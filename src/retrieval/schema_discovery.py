@@ -45,11 +45,10 @@ CATEGORICAL_FILTER_FIELDS: FrozenSet[str] = frozenset(
 
 def _get_qdrant_client() -> QdrantClient:
     """Get Qdrant client from application settings."""
+    from .qdrant_client_factory import create_qdrant_client
+
     settings = get_settings()
-    return QdrantClient(
-        url=settings.QDRANT_URL,
-        timeout=settings.TIMEOUT,
-    )
+    return create_qdrant_client(timeout=settings.TIMEOUT)
 
 
 def discover_fields_from_payloads(

@@ -1,16 +1,15 @@
 """Crash recovery and stale document-lock cleanup.
 
-Called once at startup (and periodically by the ingest worker) to reconcile
-the ``document_store_documents`` and ``document_store_jobs`` tables after an
-ungraceful shutdown: in-flight documents are flipped to ``failed`` so the UI
-shows a retry option instead of a permanently stuck status, and document
-locks held by dead/missing jobs are released.
+Called once at startup to reconcile the ``document_store_documents`` and
+``document_store_jobs`` tables after an ungraceful shutdown: in-flight
+documents are flipped to ``failed`` so the UI shows a retry option instead
+of a permanently stuck status, and document locks held by dead/missing jobs
+are released.
 """
 
 from __future__ import annotations
 
 import sqlite3
-from typing import Optional
 
 from ..db.database import get_connection
 from .schema import _INTERRUPTED_STATUSES
@@ -35,10 +34,7 @@ def _release_stale_document_locks(conn: sqlite3.Connection) -> int:
     return cursor.rowcount
 
 
-def recover_interrupted_documents(
-    recover_queued_jobs: bool = True,
-    stale_processing_threshold_seconds: Optional[float] = None,
-) -> int:
+def recover_interrupted_documents(recover_queued_jobs: bool = True) -> int:
     """Mark documents stuck in an in-flight status as failed.
 
     Called once at startup. Returns the number of documents recovered.
@@ -59,104 +55,53 @@ def recover_interrupted_documents(
     pick them up after an API-container restart -- only 'processing' jobs
     (from a worker crash) are marked failed.
 
-    When ``stale_processing_threshold_seconds`` is set, only 'processing' jobs
-    whose ``updated_at`` is older than the threshold (relative to now) are
-    marked failed. This is used by the worker's periodic stuck-job sweep: a
-    job that has been 'processing' for longer than the Docling timeout is
-    presumed hung (worker OOM, infinite loop) and marked failed. When None
-    (the default, used at startup), all 'processing' jobs are recovered.
+    Live in-flight jobs are never inspected here: a running job is bounded by
+    the hard asyncio timeout in ``handlers._run_job_with_hard_timeout``,
+    whose monotonic clock cannot be fooled by host sleep or clock jumps.
     """
     conn = get_connection()
     try:
-        placeholders = ",".join("?" for _ in _INTERRUPTED_STATUSES)
-        job_rows = 0
-        if stale_processing_threshold_seconds is not None:
-            # Worker periodic sweep: only mark 'processing' jobs whose
-            # updated_at is older than the threshold as stale/hung. Also
-            # mark the corresponding documents as failed -- but ONLY those
-            # whose job is actually stale, not all in-flight documents.
-            # max(1, ...) avoids int() truncating sub-second thresholds to 0,
-            # which would match all processing jobs regardless of age.
-            stale_secs = max(1, int(stale_processing_threshold_seconds))
-            stale_doc_ids = conn.execute(
-                """
-                SELECT DISTINCT document_id
-                FROM document_store_jobs
-                WHERE status = 'processing'
-                  AND updated_at < datetime('now', ? || ' seconds')
-                """,
-                (f"-{stale_secs}",),
-            ).fetchall()
-            if stale_doc_ids:
-                doc_placeholders = ",".join("?" for _ in stale_doc_ids)
-                cursor = conn.execute(
-                    f"""
-                    UPDATE document_store_documents
-                    SET status = 'failed',
-                        error = 'Worker timed out (job hung beyond conversion timeout)',
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE id IN ({doc_placeholders})
-                      AND status IN ({placeholders})
-                    """,
-                    tuple(r[0] for r in stale_doc_ids) + tuple(_INTERRUPTED_STATUSES),
-                )
-                count = cursor.rowcount
-            else:
-                count = 0
+        # Startup recovery: mark interrupted documents failed — a restarted
+        # process has no in-flight job to resume. in_process mode also flips
+        # 'queued' docs (their BackgroundTask died with the process, so the
+        # document would stay 'queued' forever); worker mode leaves them for
+        # the ingest-worker to pick up.
+        doc_statuses = _INTERRUPTED_STATUSES + (("queued",) if recover_queued_jobs else ())
+        doc_placeholders = ",".join("?" for _ in doc_statuses)
+        cursor = conn.execute(
+            f"""
+            UPDATE document_store_documents
+            SET status = 'failed',
+                error = 'Interrupted by server restart',
+                updated_at = CURRENT_TIMESTAMP
+            WHERE status IN ({doc_placeholders})
+            """,
+            tuple(doc_statuses),
+        )
+        count = cursor.rowcount
+        if recover_queued_jobs:
             job_cursor = conn.execute(
                 """
                 UPDATE document_store_jobs
                 SET status = 'failed',
-                    error = 'Worker timed out (job hung beyond conversion timeout)',
-                    updated_at = CURRENT_TIMESTAMP
-                WHERE status = 'processing'
-                  AND updated_at < datetime('now', ? || ' seconds')
-                """,
-                (f"-{stale_secs}",),
-            )
-            job_rows = job_cursor.rowcount
-        else:
-            # Startup recovery: mark interrupted documents failed — a
-            # restarted process has no in-flight job to resume. in_process
-            # mode also flips 'queued' docs (their BackgroundTask died with
-            # the process, so the document would stay 'queued' forever);
-            # worker mode leaves them for the ingest-worker to pick up.
-            doc_statuses = _INTERRUPTED_STATUSES + (("queued",) if recover_queued_jobs else ())
-            doc_placeholders = ",".join("?" for _ in doc_statuses)
-            cursor = conn.execute(
-                f"""
-                UPDATE document_store_documents
-                SET status = 'failed',
                     error = 'Interrupted by server restart',
                     updated_at = CURRENT_TIMESTAMP
-                WHERE status IN ({doc_placeholders})
-                """,
-                tuple(doc_statuses),
+                WHERE status IN ('queued', 'processing')
+                """
             )
-            count = cursor.rowcount
-            if recover_queued_jobs:
-                job_cursor = conn.execute(
-                    """
-                    UPDATE document_store_jobs
-                    SET status = 'failed',
-                        error = 'Interrupted by server restart',
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE status IN ('queued', 'processing')
-                    """
-                )
-            else:
-                # Worker startup: all 'processing' jobs are interrupted;
-                # 'queued' jobs must survive so the worker can pick them up.
-                job_cursor = conn.execute(
-                    """
-                    UPDATE document_store_jobs
-                    SET status = 'failed',
-                        error = 'Interrupted by worker restart',
-                        updated_at = CURRENT_TIMESTAMP
-                    WHERE status = 'processing'
-                    """
-                )
-            job_rows = job_cursor.rowcount
+        else:
+            # Worker startup: all 'processing' jobs are interrupted;
+            # 'queued' jobs must survive so the worker can pick them up.
+            job_cursor = conn.execute(
+                """
+                UPDATE document_store_jobs
+                SET status = 'failed',
+                    error = 'Interrupted by worker restart',
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE status = 'processing'
+                """
+            )
+        job_rows = job_cursor.rowcount
         released_locks = _release_stale_document_locks(conn)
         if count or job_rows or released_locks:
             conn.commit()

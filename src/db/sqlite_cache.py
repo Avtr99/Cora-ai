@@ -1,10 +1,14 @@
 import asyncio
 import json
 import logging
+import time
 from typing import Optional, Dict, Any
 from ..db.database import get_connection
 
 logger = logging.getLogger(__name__)
+
+_EXPIRED_SWEEP_INTERVAL_SECONDS = 60.0
+
 
 class SQLiteCache:
     """Persistent cache backed by local SQLite.
@@ -15,6 +19,7 @@ class SQLiteCache:
 
     def __init__(self, default_ttl_seconds: int = 86400):
         self.default_ttl_seconds = default_ttl_seconds
+        self._last_prune_at: float = 0.0
 
     @property
     def enabled(self) -> bool:
@@ -52,7 +57,10 @@ class SQLiteCache:
         conn = get_connection()
         try:
             cursor = conn.cursor()
-            cursor.execute("DELETE FROM backend_cache WHERE expires_at <= datetime('now')")
+            now = time.monotonic()
+            if now - self._last_prune_at >= _EXPIRED_SWEEP_INTERVAL_SECONDS:
+                cursor.execute("DELETE FROM backend_cache WHERE expires_at <= datetime('now')")
+                self._last_prune_at = now
             cursor.execute(
                 """
                 INSERT INTO backend_cache (hash_key, handler_type, cached_data, expires_at)

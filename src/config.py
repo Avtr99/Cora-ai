@@ -74,6 +74,9 @@ class Settings(BaseSettings):
     QDRANT_URL: Optional[str] = None  # Required for vector store, validated on use
     QDRANT_COLLECTION_NAME: str = "cora_dense_only"
     QDRANT_TIMEOUT: int = 120
+    # Use binary Protobuf over HTTP/2 (port 6334) when talking to Qdrant directly.
+    QDRANT_PREFER_GRPC: bool = False
+    QDRANT_GRPC_PORT: int = 6334
     # Caps upsert payload size for large PDFs to avoid gRPC/HTTP message limits.
     QDRANT_UPSERT_BATCH_SIZE: int = 1000
 
@@ -231,10 +234,6 @@ class Settings(BaseSettings):
     INGEST_WORKER_HEARTBEAT_INTERVAL_SECONDS: float = 10.0
     # Must be well under INGEST_WORKER_STALE_SECONDS so is_worker_alive() stays true during long conversions.
     INGEST_WORKER_STALE_SECONDS: float = 30.0
-    # Stuck-job sweep cadence (one cheap UPDATE every N polls avoids redundant DB writes).
-    INGEST_WORKER_STALE_SWEEP_EVERY_N_POLLS: int = 5
-    # Must be > DOCUMENT_JOB_HARD_TIMEOUT_MARGIN_SECONDS so the hard timeout fires before the sweep.
-    INGEST_WORKER_STALE_GRACE_SECONDS: float = 180.0
 
     # --- Docling standard (classical, non-VLM) PDF conversion ---
     # Formula/picture enrichment loads VLMs, so they are OFF by default (opt in via .env).
@@ -248,9 +247,8 @@ class Settings(BaseSettings):
     # "fast" = 20% faster, ~70MB less RAM (see results/docling_benchmark_full/COMPARISON.md).
     DOCUMENT_DOCLING_TABLE_MODE: str = "fast"
     # Opt-in: decode formula regions via Docling's built-in CodeFormulaV2 VLM
-    # (~610MB model, unstable on CPU). OFF by default — undecoded formulas emit
-    # a placeholder that _recover_flattened_formulas replaces with hedged
-    # flattened text-layer content (see converter.py).
+    # (~610MB model, unstable on CPU). OFF by default — undecoded formulas are
+    # redacted to a clear placeholder instead of flattened math (see converter.py).
     DOCUMENT_DOCLING_DO_FORMULAS: bool = False
     DOCUMENT_DOCLING_MAX_FILE_BYTES: int = 50 * 1024 * 1024
     # Docling returns PARTIAL_SUCCESS past this; we surface a clear timeout error instead of indexing partial docs.
@@ -259,6 +257,8 @@ class Settings(BaseSettings):
     DOCUMENT_JOB_HARD_TIMEOUT_MARGIN_SECONDS: float = 120.0
     # Pre-downloaded Docling model artifacts. Docker prebakes /app/models/docling at build time.
     DOCLING_ARTIFACTS_PATH: Optional[str] = None
+    # Inference/parser thread count per Docling worker (0 = auto-detect cgroup/CPU cap up to 4).
+    DOCUMENT_DOCLING_NUM_THREADS: int = 0
 
     @property
     def allowed_document_dirs_resolved(self) -> list:
@@ -272,7 +272,7 @@ class Settings(BaseSettings):
         "CONVERSATIONAL_INTENT_CACHE_SIZE", "CONVERSATIONAL_INTENT_MAX_TOKENS",
         "CONVERSATIONAL_MAX_OUTPUT_TOKENS", "SUBQUERY_CANDIDATES",
         "DOCUMENT_INGESTION_CONCURRENCY", "EMBEDDING_BATCH_SIZE",
-        "QDRANT_UPSERT_BATCH_SIZE", "INGEST_WORKER_STALE_SWEEP_EVERY_N_POLLS",
+        "QDRANT_UPSERT_BATCH_SIZE", "QDRANT_GRPC_PORT",
         "CHUNK_SIZE",
     )
     @classmethod
@@ -280,6 +280,14 @@ class Settings(BaseSettings):
         """Ensure integer settings are positive."""
         if v <= 0:
             raise ValueError(f"{info.field_name} must be a positive integer")
+        return v
+
+    @field_validator("DOCUMENT_DOCLING_NUM_THREADS")
+    @classmethod
+    def validate_non_negative_int(cls, v: int, info) -> int:
+        """Allow 0 (auto-detect) or a positive thread count."""
+        if v < 0:
+            raise ValueError(f"{info.field_name} must be >= 0")
         return v
 
     @field_validator("DOCUMENT_LLM_CONVERSION_PROMPT")
@@ -296,7 +304,6 @@ class Settings(BaseSettings):
         "INGEST_WORKER_POLL_INTERVAL_SECONDS",
         "INGEST_WORKER_HEARTBEAT_INTERVAL_SECONDS",
         "INGEST_WORKER_STALE_SECONDS",
-        "INGEST_WORKER_STALE_GRACE_SECONDS",
     )
     @classmethod
     def validate_positive_timeout(cls, v: float, info) -> float:

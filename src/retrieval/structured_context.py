@@ -6,6 +6,7 @@ scrolled records.
 """
 
 from dataclasses import dataclass
+from functools import lru_cache
 import math
 import re
 from typing import Any, Dict, Iterable, List, Optional, Tuple
@@ -140,11 +141,13 @@ def _get_nonempty_str(metadata: Dict[str, Any], keys: list[str]) -> str:
     return ""
 
 
+@lru_cache(maxsize=512)
 def _normalize_field(field: str) -> str:
     """Lowercase a column name and collapse punctuation to spaces."""
     return re.sub(r"[^\w]+", " ", field).strip().lower()
 
 
+@lru_cache(maxsize=512)
 def _field_role(field: str) -> Optional[str]:
     """Return the conceptual role (id/name/status/country) for a column, if any."""
     normalized = _normalize_field(field)
@@ -158,6 +161,7 @@ def _field_role(field: str) -> Optional[str]:
     return None
 
 
+@lru_cache(maxsize=512)
 def _numeric_canonical(field: str) -> Optional[str]:
     """Return the canonical numeric label for a column, or None if not summable."""
     normalized = _normalize_field(field)
@@ -168,6 +172,33 @@ def _numeric_canonical(field: str) -> Optional[str]:
             if alias in normalized:
                 return canonical
     return None
+
+
+@lru_cache(maxsize=128)
+def _column_plan(
+    columns: Tuple[str, ...],
+) -> Tuple[Optional[str], Tuple[str, ...], Tuple[str, ...], Tuple[Tuple[str, str], ...]]:
+    """Precompute ``(id_label, ordered_cols, status_cols, numeric_cols)`` for a row schema."""
+    roles = {label: _field_role(label) for label in columns}
+    id_label = next((label for label, role in roles.items() if role == "id"), None)
+    name_label = next((label for label, role in roles.items() if role == "name"), None)
+    ordered: List[str] = []
+    if id_label:
+        ordered.append(id_label)
+    if name_label and name_label not in ordered:
+        ordered.append(name_label)
+    ordered_set = set(ordered)
+    for label in columns:
+        if label not in ordered_set and (roles[label] or _numeric_canonical(label)):
+            ordered.append(label)
+            ordered_set.add(label)
+    status_cols = tuple(label for label, role in roles.items() if role == "status")
+    numeric_cols = tuple(
+        (label, canon)
+        for label in columns
+        if (canon := _numeric_canonical(label)) is not None
+    )
+    return id_label, tuple(ordered), status_cols, numeric_cols
 
 
 def _parse_count(value: Optional[str]) -> Optional[float]:
@@ -203,16 +234,22 @@ def _dataset_facts(
     counts: Dict[str, int] = {}
     numeric_fields: set[str] = set()
 
+    last_cols: Optional[Tuple[str, ...]] = None
+    status_cols: Tuple[str, ...] = ()
+    numeric_cols: Tuple[Tuple[str, str], ...] = ()
+
     for fields in rows:
-        for label, value in fields.items():
-            role = _field_role(label)
-            if role == "status" and value:
+        cols = tuple(fields.keys())
+        if cols != last_cols:
+            last_cols = cols
+            _, _, status_cols, numeric_cols = _column_plan(cols)
+        for label in status_cols:
+            value = fields.get(label)
+            if value:
                 status_counts[value] = status_counts.get(value, 0) + 1
-            canonical = _numeric_canonical(label)
-            if canonical is None:
-                continue
+        for label, canonical in numeric_cols:
             numeric_fields.add(canonical)
-            amount = _parse_count(value)
+            amount = _parse_count(fields.get(label))
             if amount is None:
                 continue
             totals[canonical] = totals.get(canonical, 0.0) + amount
@@ -258,48 +295,51 @@ def _dataset_facts(
     return facts
 
 
+def _has_displayable_row(fields: Dict[str, str]) -> bool:
+    """True when ``_format_row_line(fields)`` would return a non-None string."""
+    if not fields:
+        return False
+    id_label, ordered, _, _ = _column_plan(tuple(fields.keys()))
+    if not id_label:
+        return False
+    if fields.get(id_label):
+        return True
+    return any(bool(fields.get(label)) for label in ordered)
+
+
 def _format_row_line(fields: Dict[str, str]) -> Optional[str]:
     """Build a single human-readable line from parsed row fields."""
     if not fields:
         return None
 
-    roles: Dict[str, Optional[str]] = {}
-    for label in fields:
-        roles[label] = _field_role(label)
-
-    id_label = next(
-        (label for label, role in roles.items() if role == "id"),
-        None,
-    )
+    id_label, ordered, _, _ = _column_plan(tuple(fields.keys()))
     if not id_label:
         return None
-
-    name_label = next(
-        (label for label, role in roles.items() if role == "name"),
-        None,
-    )
-
-    ordered = [id_label]
-    if name_label:
-        ordered.append(name_label)
-    ordered += [
-        label for label in fields
-        if label not in ordered and (_field_role(label) or _numeric_canonical(label))
-    ]
 
     details = [f"{label}: {fields[label]}" for label in ordered if fields.get(label)]
     return ". ".join(details) + "." if details else None
 
 
-def _row_from_metadata(record: Dict[str, Any]) -> Tuple[Any, Optional[Dict[str, str]], Optional[str]]:
-    """Return ``(dedup_key, fields, line)`` from typed row_data metadata."""
+def _extract_row_fields(record: Dict[str, Any]) -> Tuple[Any, Optional[Dict[str, str]]]:
     metadata = record.get("metadata") or {}
     row_data = metadata.get("row_data")
     if not row_data:
+        return None, None
+    fields = {
+        (k if isinstance(k, str) else str(k)): (
+            v.strip() if isinstance(v, str) else (str(v).strip() if v is not None else "")
+        )
+        for k, v in row_data.items()
+    }
+    return metadata.get("row_id") or record.get("json_index", 0), fields
+
+
+def _row_from_metadata(record: Dict[str, Any]) -> Tuple[Any, Optional[Dict[str, str]], Optional[str]]:
+    """Return ``(dedup_key, fields, line)`` from typed row_data metadata."""
+    key, fields = _extract_row_fields(record)
+    if fields is None:
         return None, None, None
-    fields = {str(k): str(v).strip() if v is not None else "" for k, v in row_data.items()}
-    line = _format_row_line(fields)
-    return metadata.get("row_id") or record.get("json_index", 0), fields, line
+    return key, fields, _format_row_line(fields)
 
 
 def _schema_line(
@@ -378,18 +418,36 @@ def build_structured_context(
     seen: set = set()
     row_lines: List[str] = []
     fact_rows: List[Dict[str, str]] = []
+    max_formatted_lines: Optional[int] = None
+    if is_dataset_row and spec.mode == "aggregate":
+        max_formatted_lines = SAMPLE_ROW_COUNT
+    elif is_dataset_row and spec.mode == "supplement":
+        max_formatted_lines = 0
+
     for record in normalized:
         if is_dataset_row:
-            key, fields, line = _row_from_metadata(record)
-        else:
-            fields = None
-            key, line = _schema_line(record, schema)
-        if line is None or key in seen:
-            continue
-        seen.add(key)
-        row_lines.append(line)
-        if fields is not None:
+            key, fields = _extract_row_fields(record)
+            if fields is None or key in seen:
+                continue
+            if max_formatted_lines is not None and len(row_lines) >= max_formatted_lines:
+                if not _has_displayable_row(fields):
+                    continue
+                seen.add(key)
+                fact_rows.append(fields)
+                continue
+            line = _format_row_line(fields)
+            if line is None:
+                continue
+            seen.add(key)
+            if max_formatted_lines is None or len(row_lines) < max_formatted_lines:
+                row_lines.append(line)
             fact_rows.append(fields)
+        else:
+            key, line = _schema_line(record, schema)
+            if line is None or key in seen:
+                continue
+            seen.add(key)
+            row_lines.append(line)
 
     total = len(seen)
     source_truncated = _is_source_truncated(normalized)

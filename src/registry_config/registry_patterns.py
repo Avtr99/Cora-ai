@@ -87,12 +87,12 @@ def get_merged_registry_patterns() -> List[RegistryPattern]:
     return list(_load_merged_registry_patterns(custom_path))
 
 
-def _document_code_pattern_key() -> tuple[str, ...]:
-    return tuple(sorted({
-        pattern
-        for registry_pattern in get_merged_registry_patterns()
-        for pattern in registry_pattern.id_patterns
-    }))
+_registry_cache_epoch: int = 0
+
+
+def get_registry_cache_epoch() -> int:
+    """Monotonic counter bumped on ``clear_registry_cache()`` so downstream caches invalidate."""
+    return _registry_cache_epoch
 
 
 @lru_cache(maxsize=8)
@@ -106,24 +106,44 @@ def _get_document_code_pattern(patterns: tuple[str, ...]) -> re.Pattern:
     )
 
 
+@lru_cache(maxsize=8)
+def _compiled_code_pattern_for_path(custom_path: Optional[str]) -> tuple[re.Pattern, bool]:
+    """Compile and cache ``(pattern, all_single_group)`` for ``custom_path``."""
+    patterns = tuple(sorted({
+        pattern
+        for registry_pattern in _load_merged_registry_patterns(custom_path)
+        for pattern in registry_pattern.id_patterns
+    }))
+    all_single_group = all(re.compile(p).groups <= 1 for p in patterns)
+    return _get_document_code_pattern(patterns), all_single_group
+
+
 # Combined document-code pattern derived from every registry's id_patterns.
 # This is the single source of truth for "what is a document code" across
 # ingestion, retrieval boosting, and structured-query detection.
-DOCUMENT_CODE_PATTERN = _get_document_code_pattern(_document_code_pattern_key())
+DOCUMENT_CODE_PATTERN = _compiled_code_pattern_for_path(None)[0]
 
 
 def clear_registry_cache() -> None:
     """Drop cached registry and document-code patterns."""
-    global DOCUMENT_CODE_PATTERN
+    global DOCUMENT_CODE_PATTERN, _registry_cache_epoch
+
+    _registry_cache_epoch += 1
     _load_merged_registry_patterns.cache_clear()
     _get_document_code_pattern.cache_clear()
-    DOCUMENT_CODE_PATTERN = _get_document_code_pattern(_document_code_pattern_key())
+    _compiled_code_pattern_for_path.cache_clear()
+    try:
+        custom_path = get_settings().CUSTOM_REGISTRY_PATTERNS
+    except Exception:
+        custom_path = None
+    DOCUMENT_CODE_PATTERN = _compiled_code_pattern_for_path(custom_path)[0]
 
 
 __all__ = [
     "RegistryPattern",
     "REGISTRY_PATTERNS",
     "get_merged_registry_patterns",
+    "get_registry_cache_epoch",
     "clear_registry_cache",
     "DOCUMENT_CODE_PATTERN",
     "find_document_codes",
@@ -140,8 +160,17 @@ def find_document_codes(text: str) -> List[str]:
     """
     if not text:
         return []
-    pattern = _get_document_code_pattern(_document_code_pattern_key())
+    try:
+        custom_path = get_settings().CUSTOM_REGISTRY_PATTERNS
+    except Exception:
+        custom_path = None
+    pattern, all_single_group = _compiled_code_pattern_for_path(custom_path)
+    if all_single_group:
+        return [
+            match.group(match.lastindex) if match.lastindex else match.group(0)
+            for match in pattern.finditer(text)
+        ]
     return [
-        next((g for g in match.groups() if g), match.group(0))
+        next((g for g in match.groups() if g is not None), match.group(0))
         for match in pattern.finditer(text)
     ]

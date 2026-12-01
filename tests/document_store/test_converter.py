@@ -124,7 +124,6 @@ def test_structured_conversion_keeps_only_nonempty_mapping_rows(tmp_path):
 def test_convert_csv_preserves_leading_zero_identifiers(tmp_path):
     """CSV cells are read as strings so identifiers like '007' keep their
     leading zeros instead of being coerced to integers by pandas."""
-    pytest.importorskip("pandas")
     from src.document_store.converter import _convert_csv
 
     csv_path = tmp_path / "projects.csv"
@@ -142,10 +141,34 @@ def test_convert_csv_preserves_leading_zero_identifiers(tmp_path):
     assert result.rows_truncated is False
 
 
+def test_convert_csv_deduplicates_duplicate_and_blank_headers(tmp_path):
+    """Duplicate, colliding (.1), blank headers, leading blank lines, and wide
+    cells (>128 KB) all convert cleanly without data loss or csv.Error."""
+    from src.document_store.converter import _convert_csv
+
+    csv_path = tmp_path / "messy.csv"
+    wide_val = "x" * 140_000
+    csv_path.write_text(
+        f"\n\nID,Notes,Notes.1,Notes,,Wide\n007,first,second,third,tail,{wide_val}\n",
+        encoding="utf-8",
+    )
+
+    result = _convert_csv(csv_path, "messy")
+    assert result.row_records == [
+        {
+            "ID": "007",
+            "Notes": "first",
+            "Notes.1": "second",
+            "Notes.2": "third",
+            "Unnamed: 4": "tail",
+            "Wide": wide_val,
+        }
+    ]
+
+
 def test_convert_csv_marks_rows_truncated_at_row_cap(tmp_path):
     """A CSV beyond the ingestion row cap is converted as a prefix and flagged
     so the row sidecar and structured retrieval treat counts as lower bounds."""
-    pytest.importorskip("pandas")
     from src.document_store.converter import _CSV_MAX_ROWS, _convert_csv
 
     csv_path = tmp_path / "big.csv"
@@ -368,25 +391,29 @@ def test_recover_flattened_formulas_replaces_placeholders():
     out = _recover_flattened_formulas(doc, doc.export_to_markdown())
 
     assert "<!-- formula-not-decoded -->" not in out
-    assert "[Formula (extracted as flattened text; fraction/summation layout may be lost): Final BLR y = min(BLR y , 25%)]" in out
-    assert "layout may be lost): PLR y = L y,s / C y,s]" in out
+    assert out.count("[Formula: omitted in Standard mode. See original PDF or use LLM API mode.]") == 2
+    assert "Final BLR" not in out
+    assert "PLR" not in out
     assert "$$E = mc^2$$" in out  # enriched formula untouched
 
 
-def test_recover_flattened_formulas_keeps_placeholders_on_mismatch():
-    """If placeholder and formula-item counts disagree, the markdown is returned
-    unchanged rather than risking splicing text into the wrong location."""
-    pytest.importorskip("docling_core.types.doc")
+def test_recover_flattened_formulas_replaces_placeholders_even_without_orig_items():
+    """Undecoded formula placeholders are always replaced with the redacted
+    marker without relying on raw text-layer orig items."""
     from src.document_store.converter import _recover_flattened_formulas
 
     doc = _FakeDoclingDocument(
         markdown="Intro\n\n<!-- formula-not-decoded -->\n\nOutro",
         num_pages=1,
-        items=[],  # no formula items, but one placeholder
+        items=[],
     )
 
     out = _recover_flattened_formulas(doc, doc.export_to_markdown())
-    assert out == doc.export_to_markdown()
+    assert out == (
+        "Intro\n\n"
+        "[Formula: omitted in Standard mode. See original PDF or use LLM API mode.]"
+        "\n\nOutro"
+    )
 
 
 def test_docling_available_false_when_not_installed():

@@ -82,6 +82,7 @@ RUN if [ "$INSTALL_INGESTION" != "false" ]; then \
 # as the non-root user below, so a later chown does not duplicate the model
 # files in a new Docker layer.
 RUN mkdir -p /app/data/documents/originals /app/data/documents/converted /app/data/documents/metadata \
+    /app/data/documents/rows /app/data/documents/docling \
     /app/data/.cache/huggingface /app/data/.cache/datasets \
     /app/db \
     /app/models \

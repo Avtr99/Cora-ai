@@ -10,9 +10,8 @@ does not stall query latency on the API container.
 The worker shares the API's SQLite DB, ``./data`` volume, and Qdrant
 instance, and owns all job recovery: ``processing`` rows left by a crash
 are marked ``failed`` on startup (a job interrupted mid-conversion cannot
-resume) while ``queued`` jobs are preserved; a heartbeat in
-``app_settings`` (~10s) lets the API warn when no worker is running; jobs
-stuck past the Docling timeout are swept on the next startup.
+resume) while ``queued`` jobs are preserved, and a heartbeat in
+``app_settings`` (~10s) lets the API warn when no worker is running.
 """
 
 from __future__ import annotations
@@ -134,9 +133,10 @@ async def run_worker(stop_event: Optional[asyncio.Event] = None) -> None:
 
     A background heartbeat task writes to ``app_settings`` every ~10s so the
     API can detect when no worker is running, even while a long document is
-    being converted/indexed. Periodically sweeps for stuck ``processing`` jobs
-    whose updated_at is older than the Docling conversion timeout and marks
-    them failed.
+    being converted/indexed. Hung jobs are bounded by the per-job hard
+    asyncio timeout in ``handlers._run_job_with_hard_timeout`` (monotonic
+    clock, immune to host sleep); rows left behind by a crashed worker are
+    recovered at startup in ``main``.
 
     Args:
         stop_event: When set, the loop drains any running tasks and exits.
@@ -144,44 +144,18 @@ async def run_worker(stop_event: Optional[asyncio.Event] = None) -> None:
     """
     settings = get_settings()
     poll_interval = float(settings.INGEST_WORKER_POLL_INTERVAL_SECONDS)
-    # Stuck-job threshold: a 'processing' job older than this (relative to its
-    # updated_at) is presumed hung. The Docling per-document timeout plus a
-    # configurable grace period.
-    stale_threshold = (
-        float(settings.DOCUMENT_DOCLING_TIMEOUT)
-        + float(settings.INGEST_WORKER_STALE_GRACE_SECONDS)
-    )
-    stale_sweep_every = max(
-        1, int(settings.INGEST_WORKER_STALE_SWEEP_EVERY_N_POLLS)
-    )
     concurrency = max(1, int(settings.DOCUMENT_INGESTION_CONCURRENCY))
     stop = stop_event or asyncio.Event()
-    poll_count = 0
     running: set[asyncio.Task] = set()
     logger.info(
-        "Ingestion worker started (concurrency={}, poll interval={}s, stale threshold={}s)",
-        concurrency, poll_interval, stale_threshold,
+        "Ingestion worker started (concurrency={}, poll interval={}s)",
+        concurrency, poll_interval,
     )
 
     heartbeat_task = asyncio.create_task(_heartbeat_loop(stop))
     try:
         while not stop.is_set():
             try:
-                # Periodic stuck-job sweep — mark 'processing' jobs whose
-                # updated_at is older than the conversion timeout as failed.
-                poll_count += 1
-                if poll_count % stale_sweep_every == 0:
-                    recovered = await asyncio.to_thread(
-                        recover_interrupted_documents,
-                        recover_queued_jobs=False,
-                        stale_processing_threshold_seconds=stale_threshold,
-                    )
-                    if recovered:
-                        logger.warning(
-                            "Stuck-job sweep: marked {} hung document(s) as failed",
-                            recovered,
-                        )
-
                 # Fill worker slots up to the configured concurrency. Each job
                 # runs in its own task. The handlers' ingestion semaphore
                 # (_get_ingestion_sem in jobs.py) is a backstop for in_process

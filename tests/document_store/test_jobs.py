@@ -346,18 +346,19 @@ async def test_process_job_hard_timeout_marks_failed(document_store_env, monkeyp
 
 
 @pytest.mark.asyncio
-async def test_hard_timeout_does_not_clobber_after_sweep_released_lock(
+async def test_hard_timeout_does_not_clobber_after_lock_released_externally(
     document_store_env, monkeypatch
 ):
-    """Race condition: if the stuck-job sweep fires before the hard timeout,
-    marks the doc failed, and releases the lock, a new job may start. When the
-    old task's hard timeout then fires, it must NOT overwrite the new job's
-    document status. The timeout handler must check lock ownership first."""
+    """Race condition: crash recovery in a restarted worker replica can mark a
+    live job failed and release its document lock (what
+    recover_interrupted_documents does at startup). A new job may then start.
+    When the old task's hard timeout fires afterwards, it must NOT overwrite
+    the new job's document status — the timeout handler must check lock
+    ownership first."""
     from src.config import reset_settings_singleton
     from src.db.database import get_connection
     from src.document_store.jobs import process_document_job
     from src.document_store.jobs_repo import create_job, get_job, update_job
-    from src.document_store.recovery import recover_interrupted_documents
     from src.document_store.repository import (
         get_document_including_deleted,
         try_acquire_document_lock,
@@ -365,7 +366,7 @@ async def test_hard_timeout_does_not_clobber_after_sweep_released_lock(
     )
     from src.document_store.uploads import save_upload
 
-    # Give enough ceiling for the test to simulate the sweep before timeout.
+    # Give enough ceiling for the test to simulate recovery before timeout.
     monkeypatch.setenv("DOCUMENT_DOCLING_TIMEOUT", "0.5")
     monkeypatch.setenv("DOCUMENT_JOB_HARD_TIMEOUT_MARGIN_SECONDS", "0.5")
     reset_settings_singleton()
@@ -375,25 +376,23 @@ async def test_hard_timeout_does_not_clobber_after_sweep_released_lock(
     old_job = create_job(record.id, "process", "process")
 
     async def slow_inner(doc_id, job_id):
-        # Simulate the sweep firing while the task is hung: mark the job
-        # failed, mark the doc failed, and release the lock -- exactly what
-        # recover_interrupted_documents does.
-        update_job(job_id, "processing")  # set updated_at so sweep can find it
-        # Force the job's updated_at into the past so the sweep targets it.
+        # Simulate crash recovery firing while the task is hung: mark the job
+        # failed, mark the doc failed, and release the lock — exactly what
+        # recover_interrupted_documents does at startup.
+        update_job(job_id, "failed", error="Interrupted by worker restart")
         conn = get_connection()
         try:
             conn.execute(
-                "UPDATE document_store_jobs SET updated_at = '2000-01-01 00:00:00' WHERE id = ?",
-                (job_id,),
+                "UPDATE document_store_documents "
+                "SET status = 'failed', error = 'Interrupted by worker restart', "
+                "processing_job_id = NULL WHERE id = ?",
+                (doc_id,),
             )
             conn.commit()
         finally:
             conn.close()
 
-        recover_interrupted_documents(
-            recover_queued_jobs=False, stale_processing_threshold_seconds=0.01
-        )
-        # Lock is now released by the sweep. Simulate a new job acquiring it.
+        # Lock is now released. Simulate a new job acquiring it.
         new_job = create_job(doc_id, "process", "process")
         assert try_acquire_document_lock(doc_id, new_job.id) is True
         update_document(doc_id, status="reading", error=None)
@@ -411,7 +410,7 @@ async def test_hard_timeout_does_not_clobber_after_sweep_released_lock(
     # have overwritten it to "failed".
     assert doc.status == "reading", (
         f"Expected 'reading' (new job's status), got '{doc.status}' -- "
-        "the hard timeout clobbered a new job after the sweep released the lock"
+        "the hard timeout clobbered a new job after the lock was released"
     )
 
     # Old job is marked failed by the timeout (that's fine -- it IS the old job).

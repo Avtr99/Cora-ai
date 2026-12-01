@@ -12,6 +12,7 @@ import json
 import logging
 from typing import Any, Dict, List, Optional, Set, Tuple
 
+import grpc
 from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.models import Filter, FieldCondition, MatchValue
 
@@ -416,26 +417,40 @@ class QdrantFilterBuilder:
 
 
 def handle_filter_search_error(
-    filter_err: UnexpectedResponse,
+    filter_err: UnexpectedResponse | grpc.RpcError,
     allow_unfiltered_fallback: bool,
 ) -> Tuple[bool, str, int]:
-    """Inspect a Qdrant UnexpectedResponse and decide on fallback.
+    """Inspect a Qdrant REST or gRPC error and decide on unfiltered fallback.
 
     Returns:
         Tuple of (should_fallback, error_message, status_code).
     """
-    status_code = filter_err.status_code
-    response_body: Dict[str, Any] = {}
-    try:
-        response_body = filter_err.structured()
-    except (ValueError, json.JSONDecodeError):
-        response_body = {}
+    if isinstance(filter_err, grpc.RpcError):
+        code = filter_err.code() if hasattr(filter_err, "code") else None
+        error_message = (
+            (filter_err.details() if hasattr(filter_err, "details") else None)
+            or str(filter_err)
+        )
+        if code in (grpc.StatusCode.INVALID_ARGUMENT, grpc.StatusCode.FAILED_PRECONDITION):
+            status_code = 400
+        elif code == grpc.StatusCode.NOT_FOUND:
+            status_code = 404
+        else:
+            status_code = 503
+    else:
+        status_code = filter_err.status_code
+        response_body: Dict[str, Any] = {}
+        try:
+            response_body = filter_err.structured()
+        except (ValueError, json.JSONDecodeError):
+            response_body = {}
 
-    error_message = (
-        response_body.get("status", {}).get("error", "")
-        if isinstance(response_body, dict)
-        else ""
-    )
+        error_message = (
+            response_body.get("status", {}).get("error", "")
+            if isinstance(response_body, dict)
+            else ""
+        )
+
     index_missing_error = "index required but not found" in error_message.lower()
     should_fallback = (
         status_code == 400

@@ -141,12 +141,20 @@ class InputSanitizer:
         self._injection_re = [
             re.compile(p, re.IGNORECASE) for p in self.INJECTION_PATTERNS
         ]
+        self._any_injection_re = re.compile(
+            "|".join(f"(?:{p})" for p in self.INJECTION_PATTERNS),
+            re.IGNORECASE,
+        )
         self._encoding_re = [
             (re.compile(p), name) for p, name in self.ENCODING_PATTERNS
         ]
         self._social_re = [
             re.compile(p, re.IGNORECASE) for p in self.SOCIAL_ENGINEERING_PATTERNS
         ]
+        self._any_social_re = re.compile(
+            "|".join(f"(?:{p})" for p in self.SOCIAL_ENGINEERING_PATTERNS),
+            re.IGNORECASE,
+        )
     
     def sanitize(self, text: str) -> SanitizationResult:
         """
@@ -258,23 +266,23 @@ class InputSanitizer:
     
     def _detect_injection_patterns(self, text: str) -> List[str]:
         """Detect prompt injection patterns."""
-        threats = []
-        
-        for pattern in self._injection_re:
-            if pattern.search(text):
-                threats.append(f"injection_pattern:{pattern.pattern[:30]}")
-        
-        return threats
-    
+        if not self._any_injection_re.search(text):
+            return []
+        return [
+            f"injection_pattern:{pattern.pattern[:30]}"
+            for pattern in self._injection_re
+            if pattern.search(text)
+        ]
+
     def _detect_social_engineering(self, text: str) -> List[str]:
         """Detect social engineering attempts."""
-        threats = []
-        
-        for pattern in self._social_re:
-            if pattern.search(text):
-                threats.append(f"social_engineering:{pattern.pattern[:30]}")
-        
-        return threats
+        if not self._any_social_re.search(text):
+            return []
+        return [
+            f"social_engineering:{pattern.pattern[:30]}"
+            for pattern in self._social_re
+            if pattern.search(text)
+        ]
 
 
 class OutputSanitizer:
@@ -306,7 +314,11 @@ class OutputSanitizer:
     def __init__(self):
         """Initialize output sanitizer."""
         self._patterns = [re.compile(p, re.IGNORECASE) for p in self.SENSITIVE_PATTERNS]
-    
+        self._any_sensitive_re = re.compile(
+            "|".join(f"(?:{p})" for p in self.SENSITIVE_PATTERNS),
+            re.IGNORECASE,
+        )
+
     def sanitize(self, text: str) -> Tuple[str, List[str]]:
         """
         Sanitize AI output to remove sensitive information.
@@ -317,17 +329,19 @@ class OutputSanitizer:
         Returns:
             Tuple of (sanitized_text, list of redacted patterns)
         """
+        if not text or not self._any_sensitive_re.search(text):
+            return text, []
+
         redacted = []
-        
         for pattern in self._patterns:
             matches = pattern.findall(text)
             if matches:
                 redacted.extend(matches[:3])  # Log first 3 matches
                 text = pattern.sub("[REDACTED]", text)
-        
+
         if redacted:
             logger.warning(f"Sensitive content redacted from output: {len(redacted)} items")
-        
+
         return text, redacted
 
 

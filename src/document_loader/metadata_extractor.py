@@ -6,6 +6,7 @@ content and filenames. Designed to be extensible for any carbon registry.
 """
 import re
 import logging
+from functools import lru_cache
 from typing import Dict, Any, Optional, List, Tuple
 from threading import Lock
 
@@ -86,6 +87,18 @@ _KNOWN_EXTENSIONS = (".md", ".txt", ".csv", ".json", ".jsonl", ".pdf")
 
 # Version embedded in the filename convention, e.g. "... v2.0.md" -> "2.0".
 _FILENAME_VERSION_PATTERN = re.compile(r'(?:^|[\s_])v(\d+(?:\.\d+)?)(?=\b|$)')
+_UNDERSCORE_RE = re.compile(r"_+")
+_NON_ALNUM_RE = re.compile(r"[^a-z0-9]+")
+
+
+@lru_cache(maxsize=256)
+def _compiled_ci_regex(pattern: str) -> re.Pattern:
+    return re.compile(pattern, re.IGNORECASE)
+
+
+@lru_cache(maxsize=128)
+def _compiled_filename_name_regex(name_lower: str) -> re.Pattern:
+    return re.compile(rf"(?<![a-z0-9]){re.escape(name_lower)}(?![a-z0-9])")
 
 
 def _strip_known_extensions(filename: str) -> str:
@@ -232,7 +245,7 @@ class MetadataExtractor:
         # Real-world filenames vary the separator: "Publisher - Title",
         # "Publisher_-_Title" (download/upload-safe naming). Normalize
         # underscores to spaces before applying the convention.
-        stem = re.sub(r"_+", " ", stem)
+        stem = _UNDERSCORE_RE.sub(" ", stem)
         if " - " not in stem:
             return None
         prefix = stem.split(" - ", 1)[0].strip()
@@ -271,14 +284,14 @@ class MetadataExtractor:
             # substrings elsewhere in the filename ("ICVCM - Review of Gold
             # Standard" is an ICVCM document about Gold Standard).
             return None
-        filename_text = re.sub(
-            r"[^a-z0-9]+", " ", _strip_known_extensions(filename).lower()
+        filename_text = _NON_ALNUM_RE.sub(
+            " ", _strip_known_extensions(filename).lower()
         )
         for pattern in self.patterns:
             if not pattern.is_registry:
                 continue
             name = pattern.name.lower()
-            if re.search(rf"(?<![a-z0-9]){re.escape(name)}(?![a-z0-9])", filename_text):
+            if _compiled_filename_name_regex(name).search(filename_text):
                 return pattern.name
         return None
 
@@ -302,16 +315,16 @@ class MetadataExtractor:
         scores: Dict[str, Tuple[int, int, int]] = {}
         pattern_by_name: Dict[str, RegistryPattern] = {}
         for pattern in self.patterns:
-            score = 0
-            for marker in pattern.content_markers:
-                if marker in text_lower:
-                    score += 1
+            score = sum(
+                1 for marker in pattern.content_markers if marker.lower() in text_lower
+            )
             if score > 0:
-                has_id_match = 0
-                for id_pattern in pattern.id_patterns:
-                    if re.search(id_pattern, text, re.IGNORECASE):
-                        has_id_match = 1
-                        break
+                has_id_match = int(
+                    any(
+                        _compiled_ci_regex(id_pattern).search(text)
+                        for id_pattern in pattern.id_patterns
+                    )
+                )
 
                 # Prefer true registry patterns over generic categories when all else ties.
                 registry_priority = 1 if pattern.is_registry else 0
@@ -340,14 +353,14 @@ class MetadataExtractor:
             for pattern in self.patterns:
                 if pattern.name == registry:
                     for id_pattern in pattern.id_patterns:
-                        match = re.search(id_pattern, text, re.IGNORECASE)
+                        match = _compiled_ci_regex(id_pattern).search(text)
                         if match:
                             return match.group(1).upper()
         
         # Try all patterns
         for pattern in self.patterns:
             for id_pattern in pattern.id_patterns:
-                match = re.search(id_pattern, text, re.IGNORECASE)
+                match = _compiled_ci_regex(id_pattern).search(text)
                 if match:
                     return match.group(1).upper()
         
@@ -369,14 +382,14 @@ class MetadataExtractor:
             for pattern in self.patterns:
                 if pattern.name == registry:
                     for ver_pattern in pattern.version_patterns:
-                        match = re.search(ver_pattern, text, re.IGNORECASE)
+                        match = _compiled_ci_regex(ver_pattern).search(text)
                         if match:
                             return match.group(1)
         
         # Try all patterns
         for pattern in self.patterns:
             for ver_pattern in pattern.version_patterns:
-                match = re.search(ver_pattern, text, re.IGNORECASE)
+                match = _compiled_ci_regex(ver_pattern).search(text)
                 if match:
                     return match.group(1)
         

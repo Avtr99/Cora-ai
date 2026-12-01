@@ -9,8 +9,9 @@ registry-specific document-code boosting.
 import logging
 import os
 import re
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
+import grpc
 from qdrant_client.common.client_exceptions import QdrantException
 from qdrant_client.http.exceptions import ResponseHandlingException, UnexpectedResponse
 
@@ -70,6 +71,7 @@ RETRIEVAL_FALLBACK_EXCEPTIONS = (
     QdrantException,
     ResponseHandlingException,
     UnexpectedResponse,
+    grpc.RpcError,
 )
 
 
@@ -126,10 +128,61 @@ def rerank_results(
         return format_results(docs_with_scores[:top_k])
 
 
+def _build_query_code_matcher(query_codes: set[str]) -> Optional[re.Pattern]:
+    """Compile a targeted matcher for only the document codes present in the query."""
+    # Allow flexible hyphen/space separators inside queried codes (e.g. "VCS 12"
+    # matching "VCS-12") and non-alphanumeric boundaries so "123G_" and
+    # "VM0048-Reducing.pdf" match identically to find_document_codes().
+    parts = [
+        part
+        for code in sorted(query_codes, key=len, reverse=True)
+        if code
+        and (part := r"[-\s]?".join(re.escape(tok) for tok in re.split(r"[-\s]+", code) if tok))
+    ]
+    if not parts:
+        return None
+    return re.compile(
+        r"(?<![A-Za-z0-9])(?:" + "|".join(parts) + r")(?![A-Za-z0-9])",
+        re.IGNORECASE,
+    )
+
+
+def _chunk_matches_query_codes(
+    doc_text: str,
+    source: str,
+    meta: Dict[str, Any],
+    query_codes: set[str],
+    matcher: Optional[re.Pattern],
+    match_cache: Optional[Dict[tuple[int, str], bool]] = None,
+) -> bool:
+    """True when a chunk's metadata, source name, or text contains any query code."""
+    indexed = meta.get("methodology_codes") if meta else None
+    if isinstance(indexed, (list, tuple, set, frozenset)) and (
+        query_codes & {str(c).upper() for c in indexed if c}
+    ):
+        return True
+    if matcher is None:
+        return False
+    cache_key = (id(doc_text), source)
+    if match_cache is not None and cache_key in match_cache:
+        return match_cache[cache_key]
+    matched = bool(
+        (source and matcher.search(source))
+        or (doc_text and matcher.search(doc_text))
+    )
+    if match_cache is not None:
+        match_cache[cache_key] = matched
+    return matched
+
+
 def diversify_by_source(
     results: Dict[str, Any],
     max_per_source: int,
     query: str,
+    *,
+    _query_codes: Optional[set[str]] = None,
+    _matcher: Optional[re.Pattern] = None,
+    _match_cache: Optional[Dict[tuple[int, str], bool]] = None,
 ) -> Dict[str, Any]:
     """Cap chunks per source to prevent single-source dominance.
 
@@ -141,24 +194,33 @@ def diversify_by_source(
     if not documents:
         return results
 
-    query_codes = set(m.upper() for m in find_document_codes(query))
+    query_codes = (
+        _query_codes
+        if _query_codes is not None
+        else {m.upper() for m in find_document_codes(query)}
+    )
+    matcher = (
+        _matcher
+        if _matcher is not None
+        else (_build_query_code_matcher(query_codes) if query_codes else None)
+    )
 
     source_counts: Dict[str, int] = {}
     keep_indices: List[int] = []
 
     for i in range(len(documents)):
         meta = results["metadatas"][i] if i < len(results.get("metadatas", [])) else {}
-        source = (meta or {}).get("source", "") or (meta or {}).get("file_name", "") or (meta or {}).get("original_filename", "") or "unknown"
+        meta_dict = meta or {}
+        source = meta_dict.get("source", "") or meta_dict.get("file_name", "") or meta_dict.get("original_filename", "") or "unknown"
 
         # Document-code-matched chunks bypass the per-source cap
-        bypassed = False
-        if query_codes:
-            doc_text = documents[i]
-            doc_codes = set(m.upper() for m in find_document_codes(doc_text))
-            source_codes = set(m.upper() for m in find_document_codes(source))
-            doc_codes.update(source_codes)
-            if query_codes & doc_codes:
-                bypassed = True
+        bypassed = bool(
+            query_codes
+            and matcher is not None
+            and _chunk_matches_query_codes(
+                documents[i], source, meta_dict, query_codes, matcher, _match_cache
+            )
+        )
 
         current_count = source_counts.get(source, 0)
         if bypassed or current_count < max_per_source:
@@ -183,6 +245,10 @@ def diversify_by_source(
 def boost_document_code_matches(
     results: Dict[str, Any],
     query: str,
+    *,
+    _query_codes: Optional[set[str]] = None,
+    _matcher: Optional[re.Pattern] = None,
+    _match_cache: Optional[Dict[tuple[int, str], bool]] = None,
 ) -> Dict[str, Any]:
     """Prioritize the primary document when a query references a specific code.
 
@@ -206,10 +272,21 @@ def boost_document_code_matches(
               (legacy +0.3 boost for relevance signalling.)
       tier 0: no code match (untouched score)
     """
-    query_codes = set(match.upper() for match in find_document_codes(query))
+    query_codes = (
+        _query_codes
+        if _query_codes is not None
+        else {match.upper() for match in find_document_codes(query)}
+    )
 
     if not query_codes or not results.get("documents"):
         return results
+
+    matcher = _matcher if _matcher is not None else _build_query_code_matcher(query_codes)
+    code_tokens_map = {
+        code: FILENAME_SEPARATOR_RE.split(code.upper())
+        for code in query_codes
+        if code
+    }
 
     def _filename_is_code(source_path: str, code: str) -> bool:
         """True when the basename without extension starts with the code.
@@ -224,7 +301,7 @@ def boost_document_code_matches(
             return False
         base = os.path.basename(source_path)
         name, _ = os.path.splitext(base)
-        code_tokens = FILENAME_SEPARATOR_RE.split(code.upper())
+        code_tokens = code_tokens_map.get(code) or FILENAME_SEPARATOR_RE.split(code.upper())
         name_tokens = FILENAME_SEPARATOR_RE.split(name.upper())
         if len(name_tokens) < len(code_tokens):
             return False
@@ -239,13 +316,13 @@ def boost_document_code_matches(
         doc_type = (metadata.get("doc_type") or "").lower()
         document_id = (metadata.get("document_id") or "").upper()
 
-        text_codes = set(m.upper() for m in find_document_codes(doc))
-        source_codes = set(m.upper() for m in find_document_codes(source))
-        doc_codes = text_codes | source_codes
-        if document_id:
-            doc_codes.add(document_id)
-
-        if not (query_codes & doc_codes):
+        has_match = (
+            (bool(document_id) and document_id in query_codes)
+            or _chunk_matches_query_codes(
+                doc, source, metadata, query_codes, matcher, _match_cache
+            )
+        )
+        if not has_match:
             ranked.append((i, 0, base_score))
             continue
 
@@ -284,7 +361,26 @@ def apply_post_processing(
     max_per_source: int,
 ) -> Dict[str, Any]:
     """Apply source diversification and document code boosting in sequence."""
+    query_codes = {m.upper() for m in find_document_codes(query)}
+    if not query_codes:
+        if max_per_source > 0:
+            return diversify_by_source(results, max_per_source, query, _query_codes=set())
+        return results
+    matcher = _build_query_code_matcher(query_codes)
+    match_cache: Dict[tuple[int, str], bool] = {}
     if max_per_source > 0:
-        results = diversify_by_source(results, max_per_source, query)
-    results = boost_document_code_matches(results, query)
-    return results
+        results = diversify_by_source(
+            results,
+            max_per_source,
+            query,
+            _query_codes=query_codes,
+            _matcher=matcher,
+            _match_cache=match_cache,
+        )
+    return boost_document_code_matches(
+        results,
+        query,
+        _query_codes=query_codes,
+        _matcher=matcher,
+        _match_cache=match_cache,
+    )

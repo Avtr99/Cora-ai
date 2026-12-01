@@ -60,16 +60,13 @@ class ComponentHealth:
 
 async def check_qdrant_health() -> ComponentHealth:
     """Check Qdrant connectivity and status."""
-    from qdrant_client import QdrantClient
+    from ..retrieval.qdrant_client_factory import create_qdrant_client
     from ..utils.patterns import check_component_health
     from ..config import get_settings
 
     def check_fn():
         settings = get_settings()
-        client = QdrantClient(
-            url=settings.QDRANT_URL,
-            timeout=10,
-        )
+        client = create_qdrant_client(url=settings.QDRANT_URL, timeout=10)
         try:
             # Lightweight connectivity check — lists all collections
             collections = client.get_collections().collections

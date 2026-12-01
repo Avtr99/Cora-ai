@@ -6,21 +6,33 @@ projects are registered?") rather than a standard semantic search, and produces
 the StructuredListSpec needed for Qdrant payload scrolling.
 """
 
+from functools import lru_cache
 import re
 from typing import Any, Dict, Optional, Tuple
 
+from ..config import get_settings
 from ..registry_config.registry_patterns import (
     RegistryPattern,
     find_document_codes,
     get_merged_registry_patterns,
+    get_registry_cache_epoch,
 )
 from .structured_spec import StructuredListSpec
 
 
-def _registry_detection_state() -> tuple[
-    list[RegistryPattern], re.Pattern, Dict[str, str], Dict[str, str]
+@lru_cache(maxsize=8)
+def _cached_detection_state(
+    custom_path: Optional[str],
+    cache_epoch: int,
+) -> tuple[
+    list[RegistryPattern],
+    re.Pattern,
+    re.Pattern,
+    Dict[str, str],
+    Dict[str, str],
 ]:
-    """Build detection tables from the current merged registry configuration."""
+    """Compile and cache detection tables and regexes per custom registry path and epoch."""
+    del cache_epoch
     patterns = get_merged_registry_patterns()
     row_entity_words = {
         word.strip()
@@ -42,6 +54,21 @@ def _registry_detection_state() -> tuple[
         + "|".join(re.escape(word) for word in sorted(row_entity_words, key=len, reverse=True))
         + r")\b",
         re.IGNORECASE,
+    )
+    aggregation_intent = _build_aggregation_intent(row_entity_pattern)
+    return patterns, row_entity_pattern, aggregation_intent, display_labels, registry_lookup
+
+
+def _registry_detection_state() -> tuple[
+    list[RegistryPattern], re.Pattern, Dict[str, str], Dict[str, str]
+]:
+    """Build detection tables from the current merged registry configuration."""
+    try:
+        custom_path = get_settings().CUSTOM_REGISTRY_PATTERNS
+    except Exception:
+        custom_path = None
+    patterns, row_entity_pattern, _, display_labels, registry_lookup = _cached_detection_state(
+        custom_path, get_registry_cache_epoch()
     )
     return patterns, row_entity_pattern, display_labels, registry_lookup
 
@@ -127,11 +154,18 @@ def _extract_registry(
     return best[1] if best else None
 
 
+_APPROVED_DATASET_RE = re.compile(
+    r"approved\s+(?:carbon\s+crediting\s+)?(?:programs?|methodolog)",
+    re.IGNORECASE,
+)
+
+
 def _detect_project_census(
     normalized: str,
     row_entity_pattern: re.Pattern,
     display_labels: Dict[str, str],
     registry_lookup: Dict[str, str],
+    aggregation_intent: Optional[re.Pattern] = None,
 ) -> Optional[StructuredListSpec]:
     """Detect a query that needs exact numbers over dataset rows.
 
@@ -172,7 +206,8 @@ def _detect_project_census(
         qdrant_filter = {"doc_type": "dataset", "registry": registry}
         display_name = f"{registry} {entity} records"
 
-    if _build_aggregation_intent(row_entity_pattern).search(normalized):
+    agg_re = aggregation_intent or _build_aggregation_intent(row_entity_pattern)
+    if agg_re.search(normalized):
         mode = "aggregate"
     elif _ROW_CONTEXT_INTENT.search(normalized):
         mode = "supplement"
@@ -214,10 +249,20 @@ def detect_structured_list_query(query: str) -> Optional[StructuredListSpec]:
         return None
 
     normalized = " ".join(query.lower().split())
-    patterns, row_entity_pattern, display_labels, registry_lookup = _registry_detection_state()
+    try:
+        custom_path = get_settings().CUSTOM_REGISTRY_PATTERNS
+    except Exception:
+        custom_path = None
+    patterns, row_entity_pattern, aggregation_intent, display_labels, registry_lookup = (
+        _cached_detection_state(custom_path, get_registry_cache_epoch())
+    )
 
     project_census = _detect_project_census(
-        normalized, row_entity_pattern, display_labels, registry_lookup
+        normalized,
+        row_entity_pattern,
+        display_labels,
+        registry_lookup,
+        aggregation_intent=aggregation_intent,
     )
     if project_census is not None:
         return project_census
@@ -226,10 +271,7 @@ def detect_structured_list_query(query: str) -> Optional[StructuredListSpec]:
     is_collection_request = bool(_COLLECTION_WORDS.search(normalized))
 
     # ... OR reference an "approved" dataset (CCP-specific fast-path).
-    is_approved_dataset = bool(re.search(
-        r"approved\s+(?:carbon\s+crediting\s+)?(?:programs?|methodolog)",
-        normalized,
-    ))
+    is_approved_dataset = bool(_APPROVED_DATASET_RE.search(normalized))
 
     if not is_collection_request and not is_approved_dataset:
         return None

@@ -337,7 +337,7 @@ POST /v1/documents (conversion_mode: standard | llm_api)
        ├─ handlers.py                 ← process / reindex / delete job handlers
        ├─ converter.py                ← PDF → Markdown
        │    ├─ standard:  Docling classical pipeline (layout + OCR + tables, non-VLM)
-       │    └─ llm_api:   Direct HTTP to OpenAI-compatible endpoint (Gemini 2.5 Flash or GPT-4.1-mini, auto-detected)
+       │    └─ llm_api:   Direct HTTP to the configured OpenAI-compatible endpoint (auto-detected)
        ├─ indexer.py                  ← chunk + embed + Qdrant upsert
        │    ├─ embeddings/            ← configured provider (default Voyage)
        │    └─ QdrantVectorStore      ← batched upsert, deduped by doc_store_id

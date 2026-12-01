@@ -17,10 +17,13 @@ worker, routes, lifespan, converter, indexer, tests) keep working unchanged.
 from __future__ import annotations
 
 from .files import (
+    docling_doc_path,
+    read_docling_document,
     read_markdown,
     read_row_data_file,
     remove_document_files,
     row_data_path,
+    write_docling_document,
     write_metadata_file,
     write_row_data_file,
 )
@@ -83,9 +86,12 @@ __all__ = [
     "parse_tags",
     "_validate_upload_mime",
     # files
+    "docling_doc_path",
+    "read_docling_document",
     "read_markdown",
     "read_row_data_file",
     "row_data_path",
+    "write_docling_document",
     "write_metadata_file",
     "write_row_data_file",
     "remove_document_files",

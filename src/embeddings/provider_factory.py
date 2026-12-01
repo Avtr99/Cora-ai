@@ -29,6 +29,7 @@ import logging
 from typing import Any, Dict
 
 from ..config import get_settings
+from .embedding_cache import CachedEmbeddings
 
 logger = logging.getLogger(__name__)
 
@@ -117,21 +118,27 @@ def create_embeddings() -> Any:
     provider = settings.EMBEDDING_PROVIDER.lower()
 
     if provider == "voyage":
-        return _create_voyage_embeddings(settings)
+        inner, model = _create_voyage_embeddings(settings)
     elif provider == "cohere":
-        return _create_cohere_embeddings(settings)
+        inner, model = _create_cohere_embeddings(settings)
     elif provider == "ollama":
-        return _create_ollama_embeddings(settings)
+        inner, model = _create_ollama_embeddings(settings)
     elif provider == "openai":
-        return _create_openai_embeddings(settings)
+        inner, model = _create_openai_embeddings(settings)
     else:
         raise ValueError(
             f"Unknown EMBEDDING_PROVIDER: '{provider}'. "
             f"Supported: voyage, cohere, ollama, openai"
         )
+    return CachedEmbeddings(
+        inner,
+        provider=provider,
+        model=model,
+        dim=settings.EMBEDDING_DIM,
+    )
 
 
-def _create_voyage_embeddings(settings) -> Any:
+def _create_voyage_embeddings(settings) -> tuple[Any, str]:
     """Voyage AI embeddings (default, 1024d with voyage-4-lite)."""
     # Scoped key (from Settings UI) takes precedence; .env key is the fallback
     # for operators who never used the UI.
@@ -144,13 +151,16 @@ def _create_voyage_embeddings(settings) -> Any:
     model = settings.EMBEDDING_MODEL or "voyage-4-lite"
     _check_dim_compatibility(model, settings.EMBEDDING_DIM, "voyage")
     logger.info("Using Voyage AI embeddings (model=%s, dim=%d)", model, settings.EMBEDDING_DIM)
-    return VoyageAIEmbeddings(
-        model=model,
-        voyage_api_key=api_key,
+    return (
+        VoyageAIEmbeddings(
+            model=model,
+            voyage_api_key=api_key,
+        ),
+        model,
     )
 
 
-def _create_cohere_embeddings(settings) -> Any:
+def _create_cohere_embeddings(settings) -> tuple[Any, str]:
     """Cohere embeddings (1024d with embed-english-v3 — drop-in compatible)."""
     api_key = settings.EMBEDDING_COHERE_API_KEY or settings.COHERE_API_KEY
     if not api_key:
@@ -161,13 +171,16 @@ def _create_cohere_embeddings(settings) -> Any:
     model = settings.EMBEDDING_MODEL or "embed-english-v3"
     _check_dim_compatibility(model, settings.EMBEDDING_DIM, "cohere")
     logger.info("Using Cohere embeddings (model=%s, dim=%d)", model, settings.EMBEDDING_DIM)
-    return CohereEmbeddings(
-        model=model,
-        cohere_api_key=api_key,
+    return (
+        CohereEmbeddings(
+            model=model,
+            cohere_api_key=api_key,
+        ),
+        model,
     )
 
 
-def _create_ollama_embeddings(settings) -> Any:
+def _create_ollama_embeddings(settings) -> tuple[Any, str]:
     """Local Ollama embeddings (fully offline, DGP-aligned).
 
     Requires a running Ollama server with the model pulled:
@@ -181,13 +194,16 @@ def _create_ollama_embeddings(settings) -> Any:
     _check_dim_compatibility(model, settings.EMBEDDING_DIM, "ollama")
     logger.info("Using Ollama embeddings (model=%s, base_url=%s, dim=%d)",
                 model, base_url, settings.EMBEDDING_DIM)
-    return OllamaEmbeddings(
-        model=model,
-        base_url=base_url,
+    return (
+        OllamaEmbeddings(
+            model=model,
+            base_url=base_url,
+        ),
+        model,
     )
 
 
-def _create_openai_embeddings(settings) -> Any:
+def _create_openai_embeddings(settings) -> tuple[Any, str]:
     """OpenAI embeddings (text-embedding-3-small with configurable dimensions).
 
     OpenAI's text-embedding-3 models support a ``dimensions`` parameter that
@@ -217,4 +233,4 @@ def _create_openai_embeddings(settings) -> Any:
     if model.startswith("text-embedding-3"):
         kwargs["dimensions"] = settings.EMBEDDING_DIM
 
-    return OpenAIEmbeddings(**kwargs)
+    return OpenAIEmbeddings(**kwargs), model

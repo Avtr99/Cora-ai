@@ -9,12 +9,14 @@ methodology documents.
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import time
 from typing import Any, Dict, List, Optional, Sequence
 
 from ..citations.source_name import get_source_name
+from ..db.database import get_connection
 from ..evaluation.grounding_metrics import composite_grounding_score
 from ..retrieval.score_utils import normalize_score, DistanceMetric
 
@@ -106,6 +108,31 @@ def _build_context(citations: Sequence[Dict[str, Any]]) -> str:
     return "\n\n".join(blocks)
 
 
+def _lookup_document_title(document_id: str) -> Optional[str]:
+    """Resolve a document's display title from SQLite without running vector search."""
+    try:
+        conn = get_connection()
+        try:
+            row = conn.execute(
+                """
+                SELECT title
+                FROM document_store_documents
+                WHERE status != 'deleted'
+                  AND title IS NOT NULL
+                  AND title != ''
+                  AND (document_id = ? OR id = ?)
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                (document_id, document_id),
+            ).fetchone()
+            return str(row["title"]) if row and row["title"] else None
+        finally:
+            conn.close()
+    except Exception:
+        return None
+
+
 def _build_citations_raw(
     documents: List[str],
     metadatas: List[Dict[str, Any]],
@@ -148,8 +175,14 @@ async def summarize_document(
     # Build retrieval filter
     where = {"document_id": document_id} if document_id else None
 
+    # Resolve document title upfront when document_id is known so retrieval +
+    # reranking run once instead of twice.
+    pre_resolved_title: Optional[str] = None
+    if document_id:
+        pre_resolved_title = await asyncio.to_thread(_lookup_document_title, document_id)
+
     # Retrieve
-    retrieval_query = _build_retrieval_query(style)
+    retrieval_query = _build_retrieval_query(style, title=pre_resolved_title)
     vector_results = await retriever.retrieve(query=retrieval_query, where=where)
 
     # Extract citations for context building
@@ -159,11 +192,10 @@ async def summarize_document(
 
     citations_raw = _build_citations_raw(documents, metadatas, distances, top_k)
 
-    # Try to extract document title from first result metadata
-    doc_title = None
-    if citations_raw:
+    # Fallback: if title wasn't in SQLite (e.g. legacy Qdrant-only corpus),
+    # check first chunk metadata and re-retrieve only when a new title emerges.
+    if not pre_resolved_title and citations_raw:
         doc_title = citations_raw[0]["metadata"].get("title")
-        # Re-build retrieval query with title if available
         if doc_title:
             enhanced_query = _build_retrieval_query(style, title=doc_title)
             if enhanced_query != retrieval_query:

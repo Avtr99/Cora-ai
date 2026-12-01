@@ -149,45 +149,65 @@ async def get_config_status() -> ConfigStatusResponse:
         warning=search_warning,
     )
 
-    # --- Qdrant dimension check ---
-    qdrant_info = None
-    try:
-        from qdrant_client import QdrantClient
-        client = QdrantClient(url=settings.QDRANT_URL, timeout=5)
+    # --- Qdrant dimension check (run off the asyncio event loop) ---
+    def _probe_qdrant() -> tuple[dict | None, str | None]:
+        import grpc
+        from qdrant_client.http.exceptions import UnexpectedResponse
+
+        from ...retrieval.qdrant_client_factory import create_qdrant_client
+
+        client = create_qdrant_client(url=settings.QDRANT_URL, timeout=5)
         try:
-            collection_name = getattr(settings, "QDRANT_COLLECTION", "cora")
-            # Try both common collection names
-            for name in [collection_name, "cora_dense_only"]:
+            primary = (
+                getattr(settings, "QDRANT_COLLECTION_NAME", None)
+                or getattr(settings, "QDRANT_COLLECTION", None)
+                or "cora_dense_only"
+            )
+            candidates = list(dict.fromkeys([primary, "cora_dense_only", "cora"]))
+            for name in candidates:
                 try:
                     info = client.get_collection(name)
-                    vector_config = info.config.params.vectors
-                    # VectorParams or dict of VectorParams
-                    if hasattr(vector_config, "size"):
-                        qdrant_dim = vector_config.size
-                    elif isinstance(vector_config, dict):
-                        first = next(iter(vector_config.values()))
-                        qdrant_dim = getattr(first, "size", None)
-                    else:
-                        qdrant_dim = None
+                except UnexpectedResponse as exc:
+                    if exc.status_code == 404:
+                        continue
+                    raise
+                except grpc.RpcError as exc:
+                    if exc.code() == grpc.StatusCode.NOT_FOUND:
+                        continue
+                    raise
+                vector_config = info.config.params.vectors
+                if hasattr(vector_config, "size"):
+                    qdrant_dim = vector_config.size
+                elif isinstance(vector_config, dict):
+                    first = next(iter(vector_config.values()))
+                    qdrant_dim = getattr(first, "size", None)
+                else:
+                    qdrant_dim = None
 
-                    qdrant_info = {
-                        "collection": name,
-                        "vector_dim": qdrant_dim,
-                        "points_count": info.points_count,
-                    }
-
-                    if qdrant_dim is not None and qdrant_dim != settings.EMBEDDING_DIM:
-                        dim_warning = (
-                            f"Embedding dimension mismatch: EMBEDDING_DIM={settings.EMBEDDING_DIM} "
-                            f"but Qdrant collection '{name}' has vector size {qdrant_dim}. "
-                            f"Re-ingest documents or update EMBEDDING_DIM to {qdrant_dim}."
-                        )
-                        warnings.append(dim_warning)
-                    break
-                except Exception:
-                    continue
+                found_info = {
+                    "collection": name,
+                    "vector_dim": qdrant_dim,
+                    "points_count": info.points_count,
+                }
+                dim_warn = None
+                if qdrant_dim is not None and qdrant_dim != settings.EMBEDDING_DIM:
+                    dim_warn = (
+                        f"Embedding dimension mismatch: EMBEDDING_DIM={settings.EMBEDDING_DIM} "
+                        f"but Qdrant collection '{name}' has vector size {qdrant_dim}. "
+                        f"Re-ingest documents or update EMBEDDING_DIM to {qdrant_dim}."
+                    )
+                return found_info, dim_warn
+            return None, None
         finally:
             client.close()
+
+    qdrant_info = None
+    try:
+        import asyncio
+
+        qdrant_info, dim_warning = await asyncio.to_thread(_probe_qdrant)
+        if dim_warning:
+            warnings.append(dim_warning)
     except Exception as e:
         qdrant_info = {"error": type(e).__name__}
         warnings.append("Could not connect to Qdrant.")

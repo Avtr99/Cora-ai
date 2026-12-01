@@ -95,6 +95,16 @@ VCM_ACRONYMS = {
 # to avoid false positives (e.g., "aim" the verb vs "AIM" the acronym).
 CASE_SENSITIVE_ONLY = {"AIM", "FLAG"}
 
+_ACRONYM_LOOKUP = {k.lower(): (k, v) for k, v in VCM_ACRONYMS.items()}
+# Alphanumeric lookarounds instead of \b so acronyms ending in punctuation
+# (e.g. "REDD+") still match before spaces, punctuation, or end-of-string.
+_ACRONYM_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:"
+    + "|".join(re.escape(k) for k in sorted(VCM_ACRONYMS, key=len, reverse=True))
+    + r")(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+
 REWRITE_PROMPT = """<system_role>
 You are a domain expert query optimizer for a Voluntary Carbon Market (VCM) knowledge base.
 Your goal is to transform ambiguous user inputs into precise, semantic vector search queries with strict metadata filtering.
@@ -451,24 +461,20 @@ class QueryRewriterAgent:
         Returns:
             Query with expanded acronyms
         """
-        expanded = query
-        for acronym, expansion in VCM_ACRONYMS.items():
-            # Expand acronyms case-insensitively, except for blocklisted ones
-            # that are also common English words (e.g., AIM, FLAG).
-            pattern = rf'\b{re.escape(acronym)}\b'
-            if re.search(pattern, expanded, re.IGNORECASE):
-                def _repl(m, acr=acronym, exp=expansion):
-                    matched = m.group(0)
-                    if matched == acr:
-                        return f"{acr} ({exp})"
-                    if acr not in CASE_SENSITIVE_ONLY and matched.lower() == acr.lower():
-                        return f"{matched} ({exp})"
-                    return matched
-                expanded = re.sub(
-                    pattern,
-                    _repl,
-                    expanded,
-                    count=1,
-                    flags=re.IGNORECASE
-                )
-        return expanded
+        if not query:
+            return query
+        expanded_seen: set[str] = set()
+
+        def _repl(match: re.Match[str]) -> str:
+            matched = match.group(0)
+            canonical, expansion = _ACRONYM_LOOKUP[matched.lower()]
+            if canonical in expanded_seen:
+                return matched
+            if canonical in CASE_SENSITIVE_ONLY and matched != canonical:
+                return matched
+            expanded_seen.add(canonical)
+            if matched == canonical:
+                return f"{canonical} ({expansion})"
+            return f"{matched} ({expansion})"
+
+        return _ACRONYM_RE.sub(_repl, query)

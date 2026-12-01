@@ -35,6 +35,7 @@ services:
       # locking needed).
       - DATABASE_URL=sqlite:////app/db/cora.db
       - QDRANT_URL=http://qdrant:6333
+      - QDRANT_PREFER_GRPC=true
       - CORS_ORIGINS=http://localhost:8000,http://localhost:8080
       # The container must listen on all interfaces so Docker port publishing
       # works. This pin wins over any UVICORN_HOST in .env (a native-dev value
@@ -84,11 +85,16 @@ services:
     environment:
       - DATABASE_URL=sqlite:////app/db/cora.db
       - QDRANT_URL=http://qdrant:6333
+      - QDRANT_PREFER_GRPC=true
       # The worker reads INGESTION_DISPATCH only to stay consistent with the
       # app; its loop is independent of this value.
       - INGESTION_DISPATCH=worker
       # Named volume supports WAL mode (see app service comment above).
       - SQLITE_JOURNAL_MODE=WAL
+      # Align job concurrency and native Docling thread pools to the 2-vCPU /
+      # 4GB container limits (~2-3GB RSS per active PDF conversion).
+      - DOCUMENT_INGESTION_CONCURRENCY=1
+      - DOCUMENT_DOCLING_NUM_THREADS=2
     volumes:
       # Shares the same named DB volume and document bind mount as app.
       - cora_db_data:/app/db

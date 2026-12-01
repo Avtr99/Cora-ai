@@ -160,11 +160,11 @@ async def _run_job_with_hard_timeout(
             "Try a smaller document, increase DOCUMENT_DOCLING_TIMEOUT, "
             "or switch to llm_api mode."
         )
-        # Only mark the document as failed if we still hold its lock. If the
-        # stuck-job sweep already marked the job failed and released the lock,
-        # a new job may have started — clobbering its status would corrupt
-        # the new job's progress. The old job is always safe to mark failed
-        # (it's identified by job_id, not document_id).
+        # Only mark the document as failed if this job still owns it. Crash
+        # recovery in a restarted worker replica may have released the lock
+        # and a new job may own the document now — clobbering its status
+        # would corrupt the new job's progress. The old job row is always
+        # safe to mark failed (it's identified by job_id, not document_id).
         record = get_document_including_deleted(document_id)
         if record is not None and record.processing_job_id == job_id:
             update_document(document_id, status="failed", error=user_error)
@@ -218,14 +218,15 @@ async def _process_document_job_inner(document_id: str, job_id: str) -> None:
         if record is None:
             return
         start = time.perf_counter()
-        chunk_count = await index_document(record, job_id=job_id)
+        chunk_count = await index_document(record, job_id=job_id, conversion_result=result)
         _log_ingestion_stage("job", "indexing", document_id, job_id, time.perf_counter() - start, chunk_count)
         update_job(job_id, "completed", f"Ready to use. {chunk_count} text sections added.")
     except Exception as exc:
         logger.exception("Document processing failed for {}", document_id)
         user_error = _classify_conversion_error(exc, record.conversion_mode if record else "standard")
-        # Only mark the document failed if we still hold the lock — the sweep
-        # may have already released it and a new job may have started.
+        # Only mark the document failed if this job still owns it — crash
+        # recovery in a restarted worker replica may have released the lock
+        # and a new job may have started.
         current = get_document_including_deleted(document_id)
         if current is not None and current.processing_job_id == job_id:
             update_document(document_id, status="failed", error=user_error)
@@ -250,10 +251,11 @@ async def _reindex_document_job_inner(document_id: str, job_id: str) -> None:
     if record is None:
         return
     try:
+        reconverted_result = None
         if not record.converted_path or not Path(record.converted_path).exists():
             _maybe_emit_docling_download_notice(job_id, record)
             start = time.perf_counter()
-            result = await convert_document(record)
+            reconverted_result = await convert_document(record)
             _log_ingestion_stage("job", "conversion", document_id, job_id, time.perf_counter() - start)
             docling_warmup._docling_models_warmed = True
 
@@ -262,12 +264,18 @@ async def _reindex_document_job_inner(document_id: str, job_id: str) -> None:
                 return
 
             start = time.perf_counter()
-            write_converted_markdown(record, result)
+            write_converted_markdown(record, reconverted_result)
+            if reconverted_result.row_records:
+                write_row_data_file(
+                    record,
+                    reconverted_result.row_records,
+                    truncated=reconverted_result.rows_truncated,
+                )
             _log_ingestion_stage("job", "markdown_writing", document_id, job_id, time.perf_counter() - start)
 
             # Persist freshly extracted VCM metadata.
             start = time.perf_counter()
-            record = set_document_metadata(document_id, result.metadata)
+            record = set_document_metadata(document_id, reconverted_result.metadata)
             _log_ingestion_stage("job", "metadata_extraction", document_id, job_id, time.perf_counter() - start)
             record = _refresh_record(document_id, job_id)
             if record is None:
@@ -279,7 +287,12 @@ async def _reindex_document_job_inner(document_id: str, job_id: str) -> None:
             if record is None:
                 return
         start = time.perf_counter()
-        chunk_count = await index_document(record, job_id=job_id)
+        if reconverted_result is not None:
+            chunk_count = await index_document(
+                record, job_id=job_id, conversion_result=reconverted_result
+            )
+        else:
+            chunk_count = await index_document(record, job_id=job_id)
         _log_ingestion_stage("job", "indexing", document_id, job_id, time.perf_counter() - start, chunk_count)
         update_job(job_id, "completed", f"Document refreshed. {chunk_count} text sections added.")
     except Exception as exc:
@@ -339,8 +352,8 @@ async def delete_document_job(document_id: str, job_id: str) -> None:
         except Exception as exc:
             logger.exception("Could not mark document {} as deleted", document_id)
             # Mark the document as failed so the UI allows a retry instead of
-            # leaving it stuck in 'deleting' forever — but only if we still
-            # hold the lock (the sweep may have released it).
+            # leaving it stuck in 'deleting' forever — but only if this job
+            # still owns the document lock.
             current = get_document_including_deleted(document_id)
             if current is not None and current.processing_job_id == job_id:
                 try:

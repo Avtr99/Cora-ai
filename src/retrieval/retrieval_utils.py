@@ -340,6 +340,8 @@ class ResultFilter:
                     overlap = alt_overlap
             if overlap > best_overlap:
                 best_overlap = overlap
+                if best_overlap >= threshold:
+                    return results
 
         if best_overlap >= threshold:
             return results

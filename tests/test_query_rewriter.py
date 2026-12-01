@@ -206,3 +206,16 @@ async def test_rewriter_preserves_vcm_methodology_identifier(rewriter, mock_llm)
 
     assert "VMR0007" in result["rewritten_query"]
     assert "Preserved exact VCM identifier(s) from original query" in result["corrections_made"]
+
+
+def test_quick_expand_acronyms_handles_redd_plus_and_case_sensitive_shadowing(rewriter):
+    """REDD+ ends with a non-word '+' and must still expand before spaces or
+    punctuation; lowercase 'aim' must not prevent uppercase 'AIM' later in the
+    same query from expanding."""
+    redd = rewriter.quick_expand_acronyms("What is REDD+ in Brazil?")
+    assert "REDD+ (Reducing Emissions from Deforestation and Forest Degradation)" in redd
+    assert rewriter.quick_expand_acronyms("REDD+foo") == "REDD+foo"
+
+    aim = rewriter.quick_expand_acronyms("Our aim is AIM compliance")
+    assert aim.startswith("Our aim is ")
+    assert "AIM (Advanced and Indirect Mitigation)" in aim

@@ -21,6 +21,7 @@ _MIN_KEYWORD_LEN = 4
 
 # Regex for extracting simple alphabetic keywords
 _KEYWORD_RE = re.compile(r"[a-zA-Z]{%d,}" % _MIN_KEYWORD_LEN)
+_ALPHA_WORD_RE = re.compile(r"[a-zA-Z]+")
 
 # Regex for VCM methodology codes (VM0007, VMD0049, ACM0003, etc.)
 _METHODOLOGY_CODE_RE = re.compile(
@@ -39,6 +40,34 @@ _STOP_WORDS: frozenset[str] = frozenset(
         "while", "will", "with", "would", "your",
     }
 )
+
+
+def _keyword_overlap_from_words(
+    answer_words: list[str],
+    evidence_words: list[str],
+) -> float:
+    answer_terms = [
+        t for t in dict.fromkeys(w for w in answer_words if len(w) >= _MIN_KEYWORD_LEN)
+        if t not in _STOP_WORDS
+    ]
+    if not answer_terms or not evidence_words:
+        return 0.0
+    evidence_tokens = set(evidence_words)
+    return sum(1 for t in answer_terms if t in evidence_tokens) / len(answer_terms)
+
+
+def _ngram_overlap_from_words(
+    answer_words: list[str],
+    evidence_words: list[str],
+    n: int = 2,
+) -> float:
+    if len(answer_words) < n or len(evidence_words) < n:
+        return 0.0
+    answer_ngrams = {" ".join(answer_words[i : i + n]) for i in range(len(answer_words) - n + 1)}
+    if not answer_ngrams:
+        return 0.0
+    evidence_ngrams = {" ".join(evidence_words[i : i + n]) for i in range(len(evidence_words) - n + 1)}
+    return sum(1 for ng in answer_ngrams if ng in evidence_ngrams) / len(answer_ngrams)
 
 
 def grounding_overlap_score(
@@ -67,26 +96,13 @@ def grounding_overlap_score(
     """
     if not answer or not citations:
         return 0.0
-
-    evidence_text = " ".join(
-        (c.get(snippet_key) or "") for c in citations
-    ).lower()
-
+    evidence_text = " ".join((c.get(snippet_key) or "") for c in citations).lower()
     if not evidence_text.strip():
         return 0.0
-
-    # Extract unique keywords from answer (preserve order, deduplicate)
-    answer_lower = answer.lower()
-    answer_terms = list(dict.fromkeys(_KEYWORD_RE.findall(answer_lower)))
-    # Filter stop words
-    answer_terms = [t for t in answer_terms if t not in _STOP_WORDS]
-
-    if not answer_terms:
-        return 0.0
-
-    evidence_tokens = set(re.findall(r'\b[a-zA-Z]+\b', evidence_text))
-    hits = sum(1 for t in answer_terms if t in evidence_tokens)
-    return hits / len(answer_terms)
+    return _keyword_overlap_from_words(
+        _ALPHA_WORD_RE.findall(answer.lower()),
+        _ALPHA_WORD_RE.findall(evidence_text),
+    )
 
 
 def methodology_grounding_score(
@@ -106,22 +122,18 @@ def methodology_grounding_score(
     if not answer:
         return 0.0
 
-    answer_codes = set(m.upper() for m in _METHODOLOGY_CODE_RE.findall(answer))
+    answer_codes = {m.upper() for m in _METHODOLOGY_CODE_RE.findall(answer)}
     if not answer_codes:
         return 1.0  # no codes to validate → pass
 
     if not citations:
         return 0.0
 
-    evidence_text = " ".join(
-        (c.get(snippet_key) or "") for c in citations
-    ).upper()
-
+    evidence_text = " ".join((c.get(snippet_key) or "") for c in citations).upper()
     if not evidence_text.strip():
         return 0.0
 
-    found = sum(1 for code in answer_codes if code in evidence_text)
-    return found / len(answer_codes)
+    return sum(1 for code in answer_codes if code in evidence_text) / len(answer_codes)
 
 
 def ngram_overlap_score(
@@ -139,26 +151,15 @@ def ngram_overlap_score(
     if not answer or not citations:
         return 0.0
 
-    evidence_text = " ".join(
-        (c.get(snippet_key) or "") for c in citations
-    ).lower()
-
+    evidence_text = " ".join((c.get(snippet_key) or "") for c in citations).lower()
     if not evidence_text.strip():
         return 0.0
 
-    def _ngrams(text: str, n: int) -> set[str]:
-        words = re.findall(r'[a-zA-Z]+', text.lower())
-        if len(words) < n:
-            return set()
-        return {" ".join(words[i : i + n]) for i in range(len(words) - n + 1)}
-
-    answer_ngrams = _ngrams(answer, n)
-    if not answer_ngrams:
-        return 0.0
-
-    evidence_ngrams = _ngrams(evidence_text, n)
-    hits = sum(1 for ng in answer_ngrams if ng in evidence_ngrams)
-    return hits / len(answer_ngrams)
+    return _ngram_overlap_from_words(
+        _ALPHA_WORD_RE.findall(answer.lower()),
+        _ALPHA_WORD_RE.findall(evidence_text),
+        n=n,
+    )
 
 
 def composite_grounding_score(
@@ -181,14 +182,38 @@ def composite_grounding_score(
         (nothing to validate), so redistribute its weight to the actual
         grounding signals: 0.55 kw + 0.0 meth + 0.45 bi
     """
-    kw = grounding_overlap_score(answer, citations, snippet_key)
-    meth = methodology_grounding_score(answer, citations, snippet_key)
-    bi = ngram_overlap_score(answer, citations, snippet_key, n=2)
+    if not answer:
+        return {
+            "keyword_overlap": 0.0,
+            "methodology_grounding": 0.0,
+            "bigram_overlap": 0.0,
+            "composite": 0.0,
+        }
 
-    has_codes = bool(_METHODOLOGY_CODE_RE.findall(answer))
+    answer_codes = {m.upper() for m in _METHODOLOGY_CODE_RE.findall(answer)}
+    has_codes = bool(answer_codes)
+    evidence_raw = " ".join((c.get(snippet_key) or "") for c in citations) if citations else ""
+
+    if not evidence_raw.strip():
+        meth = 0.0 if has_codes else 1.0
+        return {
+            "keyword_overlap": 0.0,
+            "methodology_grounding": round(meth, 4),
+            "bigram_overlap": 0.0,
+            "composite": round(0.3 * meth if has_codes else 0.0, 4),
+        }
+
+    answer_words = _ALPHA_WORD_RE.findall(answer.lower())
+    evidence_words = _ALPHA_WORD_RE.findall(evidence_raw.lower())
+
+    kw = _keyword_overlap_from_words(answer_words, evidence_words)
+    bi = _ngram_overlap_from_words(answer_words, evidence_words, n=2)
     if has_codes:
+        evidence_upper = evidence_raw.upper()
+        meth = sum(1 for code in answer_codes if code in evidence_upper) / len(answer_codes)
         composite = 0.4 * kw + 0.3 * meth + 0.3 * bi
     else:
+        meth = 1.0
         composite = 0.55 * kw + 0.45 * bi
 
     return {

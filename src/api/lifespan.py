@@ -451,6 +451,36 @@ def get_initialization_status():
     }
 
 
+def _resolve_docling_threads(configured: int) -> int:
+    """Resolve the CPU thread count for Docling's native inference/parser pools."""
+    if configured > 0:
+        return configured
+    import math
+    import os
+    from pathlib import Path
+
+    # Respect Linux container CPU quotas (cgroup v2 / v1) so a 2-vCPU container
+    # on a 16-core host does not oversubscribe ONNX Runtime / OpenMP threads.
+    try:
+        cpu_max = Path("/sys/fs/cgroup/cpu.max")
+        if cpu_max.exists():
+            parts = cpu_max.read_text(encoding="utf-8").strip().split()
+            if len(parts) == 2 and parts[0] != "max":
+                quota, period = int(parts[0]), int(parts[1])
+                if quota > 0 and period > 0:
+                    return max(1, min(4, math.ceil(quota / period)))
+        cfs_quota = Path("/sys/fs/cgroup/cpu/cpu.cfs_quota_us")
+        cfs_period = Path("/sys/fs/cgroup/cpu/cpu.cfs_period_us")
+        if cfs_quota.exists() and cfs_period.exists():
+            quota = int(cfs_quota.read_text(encoding="utf-8").strip())
+            period = int(cfs_period.read_text(encoding="utf-8").strip())
+            if quota > 0 and period > 0:
+                return max(1, min(4, math.ceil(quota / period)))
+    except Exception:
+        pass
+    return max(1, min(4, os.cpu_count() or 2))
+
+
 def _build_docling_converter():
     """Construct a Docling DocumentConverter from settings (classical, non-VLM).
 
@@ -462,13 +492,20 @@ def _build_docling_converter():
     """
     from pathlib import Path
 
+    from docling.datamodel.backend_options import ThreadedDoclingParseBackendOptions
     from docling.datamodel.base_models import InputFormat
-    from docling.datamodel.pipeline_options import PdfPipelineOptions, TableFormerMode
+    from docling.datamodel.pipeline_options import (
+        AcceleratorOptions,
+        PdfPipelineOptions,
+        TableFormerMode,
+    )
     from docling.document_converter import DocumentConverter, PdfFormatOption
 
     settings = get_settings()
+    num_threads = _resolve_docling_threads(settings.DOCUMENT_DOCLING_NUM_THREADS)
 
     pipeline_options = PdfPipelineOptions(
+        accelerator_options=AcceleratorOptions(num_threads=num_threads),
         do_ocr=settings.DOCUMENT_DOCLING_DO_OCR,
         do_table_structure=settings.DOCUMENT_DOCLING_DO_TABLES,
         do_formula_enrichment=settings.DOCUMENT_DOCLING_DO_FORMULAS,
@@ -505,7 +542,7 @@ def _build_docling_converter():
         )
         from docling.datamodel.pipeline_options import RapidOcrOptions
 
-        pipeline_options.ocr_options = RapidOcrOptions()
+        pipeline_options.ocr_options = RapidOcrOptions(lang=["en"])
 
     # TableFormer accuracy vs speed.
     if settings.DOCUMENT_DOCLING_TABLE_MODE.lower() == "fast":
@@ -543,7 +580,12 @@ def _build_docling_converter():
 
     return DocumentConverter(
         format_options={
-            InputFormat.PDF: PdfFormatOption(pipeline_options=pipeline_options),
+            InputFormat.PDF: PdfFormatOption(
+                pipeline_options=pipeline_options,
+                backend_options=ThreadedDoclingParseBackendOptions(
+                    parser_threads=min(4, num_threads)
+                ),
+            ),
         }
     )
 

@@ -260,6 +260,11 @@ class RouterAgent:
             _build_kb_keywords(self._registry_patterns) | _ROUTING_ONLY_KB_KEYWORDS
         )
         self.doc_id_patterns: list[str] = _build_doc_id_patterns(self._registry_patterns)
+        self._doc_id_re: Optional[re.Pattern] = (
+            re.compile("|".join(f"(?:{p})" for p in self.doc_id_patterns), re.IGNORECASE)
+            if self.doc_id_patterns
+            else None
+        )
         self.kb_category_names: set[str] = {p.name.lower() for p in self._registry_patterns}
 
         # Build the LLM router prompt once at init so it picks up the current
@@ -274,6 +279,9 @@ class RouterAgent:
         # _indexed_document_match). Populated lazily on first route call.
         self._doc_inventory: list = []
         self._doc_inventory_at: float = 0.0
+        self._indexed_sig: Optional[tuple[int, int, int, int]] = None
+        self._indexed_doc_ids: list[tuple[int, str, str]] = []
+        self._indexed_bigram_map: dict[tuple[str, str], tuple[tuple[int, int], str]] = {}
 
         logger.info(
             "Router initialized: %d KB keywords, %d doc-ID patterns from %d categories",
@@ -310,9 +318,8 @@ class RouterAgent:
         query_lower = query.lower()
 
         # --- Pass 1: Document ID detection (highest confidence) ---
-        for pattern in self.doc_id_patterns:
-            if re.search(pattern, query, re.IGNORECASE):
-                return (RouteDecision.KNOWLEDGE_BASE, 0.95, "Document ID detected")
+        if self._doc_id_re is not None and self._doc_id_re.search(query):
+            return (RouteDecision.KNOWLEDGE_BASE, 0.95, "Document ID detected")
 
         # --- Pass 1.5: Indexed-document identity ---
         # The keyword/category sets only cover the built-in VCM taxonomy. A
@@ -381,6 +388,49 @@ class RouterAgent:
             self._doc_inventory_at = now
         return self._doc_inventory
 
+    def _ensure_inventory_index(self, docs: list) -> None:
+        """Build O(1) bigram + normalized doc_id lookup tables when inventory changes."""
+        sig = (
+            id(docs),
+            len(docs),
+            id(docs[0]) if docs else 0,
+            id(docs[-1]) if docs else 0,
+        )
+        if sig == self._indexed_sig:
+            return
+        doc_ids: list[tuple[int, str, str]] = []
+        seen_norm_ids: set[str] = set()
+        bigram_map: dict[tuple[str, str], tuple[tuple[int, int], str]] = {}
+
+        for rec_idx, record in enumerate(docs):
+            title = getattr(record, "title", None)
+            doc_id = (getattr(record, "document_id", None) or "").strip()
+            if len(doc_id) >= 3:
+                norm_id = _ALNUM_RE.sub("", doc_id.lower())
+                if norm_id and norm_id not in seen_norm_ids:
+                    seen_norm_ids.add(norm_id)
+                    label = title or getattr(record, "original_filename", None) or doc_id
+                    doc_ids.append((rec_idx, norm_id, label))
+            for field_idx, text in enumerate((
+                title,
+                getattr(record, "original_filename", None),
+                getattr(record, "publisher", None),
+                getattr(record, "registry", None),
+                getattr(record, "category", None),
+            )):
+                if not text:
+                    continue
+                rank = (rec_idx, field_idx)
+                label = title or text
+                for bg in _identity_bigrams(text):
+                    existing = bigram_map.get(bg)
+                    if existing is None or rank < existing[0]:
+                        bigram_map[bg] = (rank, label)
+
+        self._indexed_doc_ids = doc_ids
+        self._indexed_bigram_map = bigram_map
+        self._indexed_sig = sig
+
     def _indexed_document_match(self, query_lower: str) -> Optional[str]:
         """Return the title/filename of an indexed document the query names,
         or None. Matches on document_id, and on distinctive token bigrams from
@@ -390,22 +440,29 @@ class RouterAgent:
         query_tokens = _TOKEN_RE.findall(query_lower)
         if len(query_tokens) < 2:
             return None
-        query_bigrams = set(zip(query_tokens, query_tokens[1:]))
-        query_alnum = _ALNUM_RE.sub("", query_lower)
-        for record in self._indexed_documents():
-            doc_id = (getattr(record, "document_id", None) or "").strip()
-            if len(doc_id) >= 3 and _ALNUM_RE.sub("", doc_id.lower()) in query_alnum:
-                return getattr(record, "title", None) or getattr(record, "original_filename", doc_id)
-            for text in (
-                getattr(record, "title", None),
-                getattr(record, "original_filename", None),
-                getattr(record, "publisher", None),
-                getattr(record, "registry", None),
-                getattr(record, "category", None),
-            ):
-                if text and _identity_bigrams(text) & query_bigrams:
-                    return getattr(record, "title", None) or text
-        return None
+        docs = self._indexed_documents()
+        if not docs:
+            return None
+        self._ensure_inventory_index(docs)
+
+        best_bigram: Optional[tuple[tuple[int, int], str]] = None
+        bigram_map = self._indexed_bigram_map
+        if bigram_map:
+            for bg in set(zip(query_tokens, query_tokens[1:])):
+                hit = bigram_map.get(bg)
+                if hit is not None and (best_bigram is None or hit[0] < best_bigram[0]):
+                    best_bigram = hit
+
+        if self._indexed_doc_ids:
+            query_alnum = _ALNUM_RE.sub("", query_lower)
+            cutoff_idx = best_bigram[0][0] if best_bigram is not None else len(docs)
+            for rec_idx, norm_id, label in self._indexed_doc_ids:
+                if rec_idx > cutoff_idx:
+                    break
+                if norm_id in query_alnum:
+                    return label
+
+        return best_bigram[1] if best_bigram is not None else None
 
     async def _llm_route(self, query: str) -> tuple:
         """

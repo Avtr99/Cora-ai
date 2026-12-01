@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import csv
+import io
 import json
 import re
-import unicodedata
 from pathlib import Path
 from typing import Any, Optional
 
@@ -13,7 +14,7 @@ from loguru import logger
 from ..config import get_settings
 from ..document_loader.metadata_extractor import get_metadata_extractor
 from ..query_processing.llm_factory import get_llm_settings
-from .files import _atomic_write_text
+from .files import _atomic_write_text, docling_doc_path, write_docling_document
 from .models import DocumentRecord
 from .storage import update_document
 from .title_utils import _build_display_title, _clean_display_name, _extract_content_title
@@ -32,6 +33,7 @@ class ConversionResult:
         metadata: Optional[dict[str, Any]] = None,
         row_records: Optional[list[dict[str, Any]]] = None,
         rows_truncated: bool = False,
+        docling_document: Optional[Any] = None,
     ) -> None:
         self.markdown = markdown
         self.page_count = page_count
@@ -39,6 +41,7 @@ class ConversionResult:
         self.metadata = metadata or {}
         self.row_records = row_records
         self.rows_truncated = rows_truncated
+        self.docling_document = docling_document
 
 
 def _ensure_title(
@@ -108,6 +111,8 @@ async def convert_document(record: DocumentRecord) -> ConversionResult:
     result.markdown = _ensure_title(
         result.markdown, record.original_filename, metadata, extension=record.extension
     )
+    if result.docling_document is not None and metadata.get("title"):
+        _sync_docling_title(result.docling_document, metadata["title"])
     result.metadata = metadata
     return result
 
@@ -117,6 +122,10 @@ def write_converted_markdown(record: DocumentRecord, result: ConversionResult) -
         raise ValueError("Converted path is not configured")
     converted_path = Path(record.converted_path)
     _atomic_write_text(converted_path, result.markdown.strip() + "\n")
+    if result.docling_document is not None:
+        write_docling_document(record, result.docling_document)
+    else:
+        docling_doc_path(record).unlink(missing_ok=True)
     update_document(
         record.id,
         converted_path=str(converted_path),
@@ -145,34 +154,85 @@ def _convert_structured_text_file(path: Path, extension: str, display_name: str)
 # are dropped; the truncation flag is persisted in the row sidecar so the
 # structured retrieval path reports counts as lower bounds instead of totals.
 _CSV_MAX_ROWS = 50_000
+_CSV_MARKDOWN_PREVIEW_ROWS = 200
+# 10 MB per cell (safe on both 32-bit Windows C long and 64-bit Linux) so wide
+# registry text/GeoJSON cells do not trip stdlib csv's 128 KB default limit.
+_CSV_MAX_FIELD_SIZE = 10 * 1024 * 1024
+if csv.field_size_limit() < _CSV_MAX_FIELD_SIZE:
+    csv.field_size_limit(_CSV_MAX_FIELD_SIZE)
 
 
 def _convert_csv(path: Path, display_name: str) -> ConversionResult:
-    try:
-        import pandas as pd
-    except ImportError as exc:
-        raise ImportError("CSV support requires pandas") from exc
-
-    # dtype=str keeps every cell as text: identifiers with leading zeros
-    # (project/serial IDs) survive, and pandas never coerces values to
-    # floats/ints that str() would mangle. Missing values stay NaN and are
-    # normalized to "" by fillna below.
-    df = pd.read_csv(path, nrows=_CSV_MAX_ROWS, dtype=str)
-    if df.empty:
+    # Read every cell as raw text via stdlib csv: identifiers with leading zeros
+    # (project/serial IDs) survive untouched without DataFrame.iterrows() boxing.
+    raw_text = _read_text(path).lstrip("\ufeff")
+    if not raw_text.strip():
         return ConversionResult(f"# {path.name}\n\nThis CSV file is empty.")
-    truncated = len(df) >= _CSV_MAX_ROWS
-    lines = [f"# {display_name}", "", f"Rows included: {len(df)}", "", "## Columns", ""]
-    lines.extend(f"- {column}" for column in df.columns)
-    lines.extend(["", "## Records", ""])
+
+    reader = csv.reader(io.StringIO(raw_text, newline=""))
+    header_row = next((row for row in reader if any(cell.strip() for cell in row)), None)
+    if not header_row:
+        return ConversionResult(f"# {path.name}\n\nThis CSV file is empty.")
+
+    def _unique_name(base: str, taken: set[str] | dict[str, Any]) -> str:
+        candidate = base
+        suffix = 1
+        while candidate in taken:
+            candidate = f"{base}.{suffix}"
+            suffix += 1
+        return candidate
+
+    columns: list[str] = []
+    used_names: set[str] = set()
+    for col_idx, raw_col in enumerate(header_row):
+        name = _unique_name(raw_col.strip() or f"Unnamed: {col_idx}", used_names)
+        used_names.add(name)
+        columns.append(name)
+    num_cols = len(columns)
     row_records: list[dict[str, Any]] = []
-    for idx, row in df.fillna("").iterrows():
-        row_record = {str(column): str(value).strip() for column, value in row.items()}
-        parts = [f"{column}: {value}" for column, value in row_record.items() if value]
+    preview_lines: list[str] = []
+    raw_rows_read = 0
+
+    for raw_values in reader:
+        if not raw_values:
+            continue
+        if raw_rows_read >= _CSV_MAX_ROWS:
+            break
+        raw_rows_read += 1
+        row_record: dict[str, str] = {}
+        parts: list[str] = []
+        for col_idx, column in enumerate(columns):
+            val = raw_values[col_idx].strip() if col_idx < len(raw_values) else ""
+            row_record[column] = val
+            if val:
+                parts.append(f"{column}: {val}")
+        if len(raw_values) > num_cols:
+            for extra_idx in range(num_cols, len(raw_values)):
+                extra_col = _unique_name(f"Unnamed: {extra_idx}", row_record)
+                val = raw_values[extra_idx].strip()
+                row_record[extra_col] = val
+                if val:
+                    parts.append(f"{extra_col}: {val}")
         if parts:
-            lines.append(f"### Row {idx + 1}")
-            lines.append("; ".join(parts))
-            lines.append("")
             row_records.append(row_record)
+            if len(row_records) <= _CSV_MARKDOWN_PREVIEW_ROWS:
+                preview_lines.append(f"### Row {raw_rows_read}")
+                preview_lines.append("; ".join(parts))
+                preview_lines.append("")
+
+    if raw_rows_read == 0:
+        return ConversionResult(f"# {path.name}\n\nThis CSV file is empty.")
+
+    truncated = raw_rows_read >= _CSV_MAX_ROWS
+    lines = [f"# {display_name}", "", f"Rows included: {raw_rows_read}", "", "## Columns", ""]
+    lines.extend(f"- {column}" for column in columns)
+    lines.extend(["", "## Records", ""])
+    lines.extend(preview_lines)
+    if len(row_records) > _CSV_MARKDOWN_PREVIEW_ROWS:
+        lines.append(
+            f"_Preview capped at {_CSV_MARKDOWN_PREVIEW_ROWS} of {len(row_records)} rows; "
+            f"all {len(row_records)} rows are indexed._"
+        )
     warnings = []
     if truncated:
         warnings.append("Only the first 50,000 rows were converted. Split very large files for best results.")
@@ -218,6 +278,9 @@ def _convert_jsonl(path: Path, display_name: str) -> ConversionResult:
 # Emitted by docling-core's Markdown serializer for detected formula regions
 # when no VLM enrichment ran (see FormulaItem handling in serializer/markdown.py).
 _DOCLING_FORMULA_PLACEHOLDER = "<!-- formula-not-decoded -->"
+_REDACTED_FORMULA_PLACEHOLDER = (
+    "[Formula: omitted in Standard mode. See original PDF or use LLM API mode.]"
+)
 
 # A page whose native (non-OCR) text layer has fewer characters than this is
 # treated as image-only/scanned for the coverage heuristic below.
@@ -236,63 +299,77 @@ def _native_text_coverage(path: Path) -> float:
     import fitz
 
     with fitz.open(str(path)) as pdf:
-        if pdf.page_count == 0:
+        total = pdf.page_count
+        if total == 0:
             return 1.0
-        pages_with_text = sum(
-            1
-            for page in pdf
-            if len(page.get_text("text").strip()) >= _NATIVE_TEXT_MIN_CHARS_PER_PAGE
-        )
-        return pages_with_text / pdf.page_count
+        # Exact early exit: once enough pages have native text to clear the
+        # scanned-page threshold, coverage >= threshold is guaranteed. If fewer
+        # pages clear it, scan every page so scanned_pct in the warning is exact.
+        needed = total * _SCANNED_PAGE_FRACTION_THRESHOLD
+        pages_with_text = 0
+        for page in pdf:
+            if len(page.get_text("text", flags=0).strip()) >= _NATIVE_TEXT_MIN_CHARS_PER_PAGE:
+                pages_with_text += 1
+                if pages_with_text >= needed:
+                    return max(pages_with_text / total, _SCANNED_PAGE_FRACTION_THRESHOLD)
+        return pages_with_text / total
 
 
-def _recover_flattened_formulas(doc: Any, markdown: str) -> str:
-    """Replace Docling's formula placeholders with hedged raw text-layer content.
+def _recover_docling_formulas_in_place(doc: Any) -> bool:
+    """Replace undecoded FormulaItems on ``doc`` with a redacted TextItem in-place.
 
-    Docling's layout model detects formula regions, but without VLM enrichment
-    its Markdown serializer discards the text extracted from the PDF text layer
-    (kept in ``FormulaItem.orig``) and emits ``<!-- formula-not-decoded -->``.
-
-    The flattened text is faithful for single-line formulas (e.g.
-    ``Final BLRy = min(BLRy, CAP BLRy, 25%)``) but loses vertical layout —
-    fraction bars and summation limits collapse, so ``× GWP / 1000`` can read
-    as ``× GWP 1000``. The text is therefore wrapped in an explicit hedge
-    marker so downstream LLMs treat it as approximate rather than authoritative
-    math, while its tokens (variable names, operators) remain available for
-    retrieval. NFKC normalization maps mathematical-alphanumeric glyphs
-    (``𝐵𝐿𝑅𝑦``) to plain ASCII (``BLRy``) so embeddings and lexical matching
-    line up with user queries.
+    Without VLM formula enrichment, Docling's raw PDF text layer flattens
+    fractions, subscripts, and summations into broken math (e.g. ``1/3`` ->
+    ``13``). Replacing undecoded ``FormulaItem`` entries with a clean
+    ``TextItem`` placeholder avoids indexing false equations, keeps Pydantic
+    union types valid for ``save_as_json``/``load_from_json``, avoids ``$$...$$``
+    wrapping, and preserves ``page_no`` provenance for ``HybridChunker``.
     """
-    if _DOCLING_FORMULA_PLACEHOLDER not in markdown:
-        return markdown
+    texts = getattr(doc, "texts", None)
+    if not isinstance(texts, list):
+        return False
+    try:
+        from docling_core.types.doc import DocItemLabel, TextItem
+    except ImportError:
+        return False
+    for idx, item in enumerate(texts):
+        if getattr(item, "label", None) == DocItemLabel.FORMULA and not getattr(item, "text", ""):
+            texts[idx] = TextItem(
+                self_ref=item.self_ref,
+                parent=item.parent,
+                children=item.children,
+                content_layer=item.content_layer,
+                label=DocItemLabel.TEXT,
+                prov=item.prov,
+                orig="",
+                text=_REDACTED_FORMULA_PLACEHOLDER,
+            )
+    return True
+
+
+def _sync_docling_title(doc: Any, title: str) -> None:
+    """Update the leading TitleItem on ``doc`` to the canonical display title."""
+    texts = getattr(doc, "texts", None)
+    if not isinstance(texts, list):
+        return
     try:
         from docling_core.types.doc import DocItemLabel
     except ImportError:
+        return
+    for item in texts:
+        if getattr(item, "label", None) == DocItemLabel.TITLE:
+            item.text = title
+            return
+        if getattr(item, "label", None) == DocItemLabel.SECTION_HEADER:
+            return
+
+
+def _recover_flattened_formulas(doc: Any, markdown: str) -> str:
+    """Replace Docling's undecoded formula placeholders with a clear redacted marker."""
+    del doc
+    if _DOCLING_FORMULA_PLACEHOLDER not in markdown:
         return markdown
-    origs = [
-        unicodedata.normalize("NFKC", item.orig).strip()
-        for item, _level in doc.iterate_items()
-        if getattr(item, "label", None) == DocItemLabel.FORMULA
-        and not getattr(item, "text", "")
-        and getattr(item, "orig", "")
-    ]
-    parts = markdown.split(_DOCLING_FORMULA_PLACEHOLDER)
-    if len(parts) - 1 != len(origs):
-        logger.warning(
-            "Formula placeholder/item count mismatch ({} placeholders, {} items); "
-            "keeping placeholders to avoid splicing text into the wrong location",
-            len(parts) - 1,
-            len(origs),
-        )
-        return markdown
-    out = [parts[0]]
-    for orig, tail in zip(origs, parts[1:]):
-        out.append(
-            f"[Formula (extracted as flattened text; fraction/summation layout "
-            f"may be lost): {orig}]"
-        )
-        out.append(tail)
-    return "".join(out)
+    return markdown.replace(_DOCLING_FORMULA_PLACEHOLDER, _REDACTED_FORMULA_PLACEHOLDER)
 
 
 def _convert_pdf_with_docling_standard(path: Path) -> ConversionResult:
@@ -349,7 +426,10 @@ def _convert_pdf_with_docling_standard(path: Path) -> ConversionResult:
         )
 
     doc = result.document
-    markdown = _recover_flattened_formulas(doc, doc.export_to_markdown())
+    recovered_in_place = _recover_docling_formulas_in_place(doc)
+    markdown = doc.export_to_markdown()
+    if not recovered_in_place:
+        markdown = _recover_flattened_formulas(doc, markdown)
     page_count = len(list(doc.pages))
     warnings: list[str] = []
     if not markdown.strip():
@@ -374,7 +454,13 @@ def _convert_pdf_with_docling_standard(path: Path) -> ConversionResult:
                 "errors or gaps — consider re-uploading with llm_api mode for "
                 "higher accuracy."
             )
-    return ConversionResult(markdown, page_count=page_count, warnings=warnings)
+    docling_ast = doc if hasattr(doc, "export_to_dict") else None
+    return ConversionResult(
+        markdown,
+        page_count=page_count,
+        warnings=warnings,
+        docling_document=docling_ast,
+    )
 
 
 def _resolve_llm_provider() -> dict[str, Any]:
@@ -540,20 +626,19 @@ async def _convert_pdf_with_llm_api(path: Path) -> ConversionResult:
 
     dpi = settings.DOCUMENT_PDF_RENDER_DPI
     zoom = dpi / 72.0
-    matrix = fitz.Matrix(zoom, zoom)
 
-    # Render all pages to PNG bytes upfront (bounded by PDF size; 200 DPI keeps
-    # each page image ~100-300KB as PNG).
-    doc = fitz.open(str(path))
-    try:
-        page_count = len(doc)
-        page_images: list[str] = []
-        for i in range(page_count):
-            pix = doc[i].get_pixmap(matrix=matrix, alpha=False)
+    def _get_page_count(pdf_path: Path) -> int:
+        with fitz.open(str(pdf_path)) as doc:
+            return len(doc)
+
+    def _render_page_b64(pdf_path: Path, page_idx: int) -> str:
+        matrix = fitz.Matrix(zoom, zoom)
+        with fitz.open(str(pdf_path)) as doc:
+            pix = doc[page_idx].get_pixmap(matrix=matrix, alpha=False)
             png_bytes = pix.tobytes("png")
-            page_images.append(base64.b64encode(png_bytes).decode("ascii"))
-    finally:
-        doc.close()
+        return base64.b64encode(png_bytes).decode("ascii")
+
+    page_count = await asyncio.to_thread(_get_page_count, path)
 
     @retry(
         retry=retry_if_exception_type((httpx.HTTPStatusError, httpx.TransportError)),
@@ -606,12 +691,13 @@ async def _convert_pdf_with_llm_api(path: Path) -> ConversionResult:
     async with httpx.AsyncClient(headers=headers) as client:
         sem = asyncio.Semaphore(concurrency)
 
-        async def _bounded(img: str) -> str:
+        async def _bounded(page_idx: int) -> str:
             async with sem:
-                return await _convert_page(client, img)
+                img_b64 = await asyncio.to_thread(_render_page_b64, path, page_idx)
+                return await _convert_page(client, img_b64)
 
         results = await asyncio.gather(
-            *(_bounded(img) for img in page_images),
+            *(_bounded(i) for i in range(page_count)),
             return_exceptions=True,
         )
 

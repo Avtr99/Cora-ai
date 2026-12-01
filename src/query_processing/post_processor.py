@@ -98,9 +98,13 @@ def enforce_word_limit(text: str, max_words: int = 650) -> Tuple[str, bool]:
     # Prefer a paragraph boundary: cutting mid-paragraph would drop a
     # paragraph-ending citation marker the answer already emitted.
     best_para = 0
+    prev_pos = 0
+    cum_words = 0
     for match in re.finditer(r"\n\n", text):
         pos = match.start()
-        if len(text[:pos].split()) <= max_words:
+        cum_words += len(text[prev_pos:pos].split())
+        prev_pos = pos
+        if cum_words <= max_words:
             best_para = pos
         else:
             break
@@ -127,11 +131,14 @@ def enforce_word_limit(text: str, max_words: int = 650) -> Tuple[str, bool]:
         boundaries.append(pos)
 
     if boundaries:
-        # Walk boundaries and pick the last one within the word budget
+        # Walk boundaries incrementally in O(N) and pick the last one within the word budget
         best_pos = 0
+        prev_pos = 0
+        cum_words = 0
         for pos in boundaries:
-            fragment = text[:pos]
-            if len(fragment.split()) <= max_words:
+            cum_words += len(text[prev_pos:pos].split())
+            prev_pos = pos
+            if cum_words <= max_words:
                 best_pos = pos
             else:
                 break

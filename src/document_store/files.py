@@ -13,6 +13,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
+from loguru import logger
+
 from .models import DocumentRecord
 from .schema import document_root
 
@@ -81,6 +83,31 @@ def read_row_data_file(record: DocumentRecord) -> tuple[list[dict[str, Any]], bo
     return data.get("rows", []), bool(data.get("truncated"))
 
 
+def docling_doc_path(record: DocumentRecord) -> Path:
+    return document_root() / "docling" / f"{record.id}.json"
+
+
+def write_docling_document(record: DocumentRecord, doc: Any) -> Path | None:
+    if doc is None or not hasattr(doc, "export_to_dict"):
+        return None
+    path = docling_doc_path(record)
+    _atomic_write_text(path, json.dumps(doc.export_to_dict(), ensure_ascii=False))
+    return path
+
+
+def read_docling_document(record: DocumentRecord) -> Any | None:
+    path = docling_doc_path(record)
+    if not path.exists():
+        return None
+    try:
+        from docling_core.types.doc import DoclingDocument
+
+        return DoclingDocument.load_from_json(path)
+    except Exception as exc:
+        logger.debug("Could not load Docling JSON sidecar for {}: {}", record.id, exc)
+        return None
+
+
 def write_metadata_file(record: DocumentRecord) -> None:
     root = document_root()
     metadata_path = root / "metadata" / f"{record.id}.json"
@@ -94,3 +121,4 @@ def remove_document_files(record: DocumentRecord) -> None:
     root = document_root()
     (root / "metadata" / f"{record.id}.json").unlink(missing_ok=True)
     row_data_path(record).unlink(missing_ok=True)
+    docling_doc_path(record).unlink(missing_ok=True)

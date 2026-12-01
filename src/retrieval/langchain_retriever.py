@@ -21,8 +21,8 @@ import asyncio
 import logging
 from typing import Dict, Any, List, Optional, Tuple
 
+import grpc
 from langchain_qdrant import QdrantVectorStore
-from qdrant_client import QdrantClient
 from qdrant_client.http.exceptions import UnexpectedResponse
 
 from ..config import get_settings, get_collection_threshold
@@ -105,10 +105,9 @@ class LangChainRetriever(MultiRoundRetrievalMixin):
         if not settings.QDRANT_URL:
             raise ValueError("QDRANT_URL is required")
 
-        qdrant_client = QdrantClient(
-            url=settings.QDRANT_URL,
-            timeout=60,
-        )
+        from .qdrant_client_factory import create_qdrant_client
+
+        qdrant_client = create_qdrant_client(timeout=60)
         
         # Pluggable embeddings (Voyage / Cohere / Ollama)
         embeddings = create_embeddings()
@@ -486,7 +485,7 @@ class LangChainRetriever(MultiRoundRetrievalMixin):
                 self._vector_store.similarity_search_with_score,
                 query=query, k=k, filter=qdrant_filter,
             )
-        except UnexpectedResponse as filter_err:
+        except (UnexpectedResponse, grpc.RpcError) as filter_err:
             should_fallback, error_message, status_code = handle_filter_search_error(
                 filter_err, effective_fallback
             )

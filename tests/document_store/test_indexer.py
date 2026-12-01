@@ -328,3 +328,98 @@ def test_chunk_markdown_malformed_markdown_still_chunks(document_store_env, monk
     chunks = chunk_markdown(record)
     assert chunks
     assert any("unclosed code" in c.page_content for c in chunks)
+
+
+def test_chunk_markdown_direct_docling_ast_preserves_page_number_and_formulas(
+    document_store_env, monkeypatch, make_record
+):
+    """Direct DoclingDocument pass-through and JSON sidecar roundtrip skip
+    Markdown re-parsing, preserve PDF page_number provenance, and emit hedged
+    formulas without LaTeX $$ wrapping."""
+    import pytest
+
+    pytest.importorskip("docling_core.types.doc")
+    from docling_core.types.doc import BoundingBox, DocItemLabel, DoclingDocument, ProvenanceItem
+
+    from src.document_store.converter import (
+        ConversionResult,
+        _recover_docling_formulas_in_place,
+        _sync_docling_title,
+    )
+    from src.document_store.files import write_docling_document
+    from src.document_store.indexer import chunk_markdown
+
+    doc = DoclingDocument(name="vm0048")
+    p3 = ProvenanceItem(page_no=3, bbox=BoundingBox(l=0, t=0, r=50, b=50), charspan=(0, 10))
+    p7 = ProvenanceItem(page_no=7, bbox=BoundingBox(l=0, t=0, r=50, b=50), charspan=(0, 10))
+    doc.add_title(text="Placeholder", prov=p3)
+    doc.add_heading(text="8.1 Baseline", level=1, prov=p3)
+    doc.add_text(label=DocItemLabel.PARAGRAPH, text="Baseline calculation rules.", prov=p3)
+    doc.add_formula(orig="BLR y = 0.25", text="", prov=p7)
+
+    assert _recover_docling_formulas_in_place(doc) is True
+    _sync_docling_title(doc, "VM0048: Reducing Emissions")
+
+    record = make_record(
+        id="doc_ast",
+        title="VM0048: Reducing Emissions",
+        document_id="VM0048",
+        original_filename="VM0048.pdf",
+    )
+    monkeypatch.setattr(
+        "src.document_store.indexer.read_markdown",
+        lambda r: (_ for _ in ()).throw(AssertionError("read_markdown should not be called")),
+    )
+
+    conv = ConversionResult(markdown="# unused", page_count=10, docling_document=doc)
+    chunks_direct = chunk_markdown(record, conversion_result=conv)
+    assert chunks_direct
+    joined = "\n".join(c.page_content for c in chunks_direct)
+    assert "VM0048: Reducing Emissions" in joined
+    assert "[Formula: omitted in Standard mode. See original PDF or use LLM API mode.]" in joined
+    assert "BLR y = 0.25" not in joined
+    assert "$$[Formula" not in joined
+    assert chunks_direct[0].metadata.get("page_number") == 3
+
+    # Reindex path: no in-memory ConversionResult, loads from JSON sidecar.
+    write_docling_document(record, doc)
+    chunks_sidecar = chunk_markdown(record)
+    assert [c.page_content for c in chunks_sidecar] == [c.page_content for c in chunks_direct]
+    assert [c.metadata.get("page_number") for c in chunks_sidecar] == [
+        c.metadata.get("page_number") for c in chunks_direct
+    ]
+
+
+def test_stale_docling_sidecar_cleared_and_ignored_in_llm_api_mode(
+    document_store_env, make_record
+):
+    """Re-writing converted markdown without a Docling AST removes any stale
+    sidecar, and llm_api records always chunk from markdown rather than a
+    leftover standard-mode sidecar."""
+    from src.document_store.converter import ConversionResult, write_converted_markdown
+    from src.document_store.files import docling_doc_path
+    from src.document_store.indexer import chunk_markdown
+    from src.document_store.storage import document_root, ensure_document_store_tables, insert_document
+
+    ensure_document_store_tables()
+    converted_path = document_root() / "converted" / "doc_stale_sidecar.md"
+    record = make_record(
+        id="doc_stale_sidecar",
+        title="LLM Reconverted",
+        conversion_mode="llm_api",
+        original_filename="sample.pdf",
+        converted_path=str(converted_path),
+    )
+    insert_document(record)
+    sidecar = docling_doc_path(record)
+    sidecar.write_text('{"stale": true}', encoding="utf-8")
+    assert sidecar.exists()
+
+    # Even if a stale sidecar existed on disk, llm_api mode ignores it.
+    converted_path.write_text("# LLM Reconverted\n\nFresh llm_api text.\n", encoding="utf-8")
+    chunks = chunk_markdown(record)
+    assert any("Fresh llm_api text." in c.page_content for c in chunks)
+
+    # Writing non-Docling ConversionResult unlinks the stale sidecar.
+    write_converted_markdown(record, ConversionResult("# LLM Reconverted\n\nUpdated text.\n"))
+    assert not sidecar.exists()

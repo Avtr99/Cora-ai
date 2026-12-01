@@ -119,60 +119,6 @@ async def test_recover_interrupted_documents_preserves_queued_in_worker_mode(doc
     assert get_job(stuck_job.id).status == "failed"
 
 
-def test_recover_interrupted_documents_stale_sweep_only_old_processing(document_store_env):
-    """Only processing jobs older than the stale threshold are failed by the sweep."""
-    from src.db.database import get_connection
-    from src.document_store.jobs_repo import get_job
-    from src.document_store.recovery import recover_interrupted_documents
-    from src.document_store.schema import ensure_document_store_tables
-
-    ensure_document_store_tables()
-
-    conn = get_connection()
-    try:
-        conn.execute(
-            """
-            INSERT INTO document_store_documents (
-                id, original_filename, stored_filename, mime_type, extension,
-                size_bytes, sha256, status, conversion_mode, original_path
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                "doc1",
-                "a.md",
-                "a.md",
-                "text/plain",
-                ".md",
-                1,
-                "sha",
-                "reading",
-                "standard",
-                "/tmp/a.md",
-            ),
-        )
-        conn.execute(
-            """
-            INSERT INTO document_store_jobs (id, document_id, action, status, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            ("job_old", "doc1", "process", "processing", "2024-01-01 00:00:00", "2000-01-01 00:00:00"),
-        )
-        conn.execute(
-            """
-            INSERT INTO document_store_jobs (id, document_id, action, status, created_at, updated_at)
-            VALUES (?, ?, ?, ?, ?, datetime('now'))
-            """,
-            ("job_new", "doc1", "process", "processing", "2024-01-01 00:00:00"),
-        )
-        conn.commit()
-    finally:
-        conn.close()
-
-    recover_interrupted_documents(stale_processing_threshold_seconds=3600)
-
-    assert get_job("job_old").status == "failed"
-    assert get_job("job_new").status == "processing"
-
 
 def test_release_stale_document_locks_clears_orphaned_lock(document_store_env):
     """A lock pointing at a deleted job row (e.g. via ON DELETE CASCADE) must

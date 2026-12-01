@@ -7,6 +7,7 @@ import re
 import threading
 import time
 import uuid
+from functools import lru_cache
 from pathlib import Path
 
 from langchain_core.documents import Document
@@ -20,7 +21,7 @@ from ..db.revisions import bump_corpus_revision
 from ..db.sqlite_cache import get_sqlite_cache
 from .logging_utils import _log_ingestion_stage
 from .models import DocumentRecord
-from .storage import read_markdown, read_row_data_file, update_document
+from .storage import read_docling_document, read_markdown, read_row_data_file, update_document
 from .title_utils import _extract_first_heading
 from ..registry_config.registry_patterns import find_document_codes, get_merged_registry_patterns
 
@@ -94,6 +95,11 @@ def _doc_type_for_record(record: DocumentRecord) -> Optional[str]:
     return lookup.get(record.registry) or lookup.get(record.category)
 
 
+@lru_cache(maxsize=512)
+def _is_id_column(key: str) -> bool:
+    return re.sub(r"[^\w]+", " ", key).strip().lower() in _ID_FIELD_NAMES
+
+
 def _row_canonical_id(record: DocumentRecord, index: int, row: dict[str, str]) -> str:
     """Return a stable ID for a dataset row.
 
@@ -102,8 +108,7 @@ def _row_canonical_id(record: DocumentRecord, index: int, row: dict[str, str]) -
     document id plus row index.
     """
     for key, value in row.items():
-        norm = re.sub(r"[^\w]+", " ", str(key)).strip().lower()
-        if norm in _ID_FIELD_NAMES and value and value.strip():
+        if _is_id_column(str(key)) and value and value.strip():
             return f"{record.id}:{value.strip()}"
     return f"{record.id}:{index}"
 
@@ -132,13 +137,46 @@ def _chunk_dataset_rows(
         "doc_type": "dataset",
         "dataset_truncated": dataset_truncated,
     }
+    try:
+        has_custom_patterns = bool(get_settings().CUSTOM_REGISTRY_PATTERNS)
+    except Exception:
+        has_custom_patterns = False
+
+    base_codes = {
+        m.upper()
+        for m in find_document_codes(f"{record.original_filename or ''}\n{record.document_id or ''}")
+    }
+    cell_code_cache: dict[str, tuple[str, ...]] = {}
+
+    def _codes_for_token(token: str) -> tuple[str, ...]:
+        hit = cell_code_cache.get(token)
+        if hit is not None:
+            return hit
+        found = tuple(m.upper() for m in find_document_codes(token))
+        if len(cell_code_cache) < 16_384:
+            cell_code_cache[token] = found
+        return found
+
     chunks: list[Document] = []
     for index, raw in enumerate(row_records):
-        row = {str(k): (str(v).strip() if v is not None else "") for k, v in raw.items()}
-        formatted = "; ".join(f"{k}: {v}" for k, v in row.items() if v)
+        row = {
+            (k if isinstance(k, str) else str(k)): (
+                v.strip() if isinstance(v, str) else (str(v).strip() if v is not None else "")
+            )
+            for k, v in raw.items()
+        }
+        parts: list[str] = []
+        codes = set(base_codes)
+        for k, v in row.items():
+            if v:
+                parts.append(f"{k}: {v}")
+                if not has_custom_patterns:
+                    codes.update(_codes_for_token(k))
+                    codes.update(_codes_for_token(v))
+        formatted = "; ".join(parts)
+        if has_custom_patterns:
+            codes.update(m.upper() for m in find_document_codes(formatted))
         row_id = _row_canonical_id(record, index, row)
-        search_text = f"{record.original_filename or ''}\n{record.document_id or ''}\n{formatted}"
-        codes = {m.upper() for m in find_document_codes(search_text)}
         chunk = Document(
             page_content=formatted,
             metadata={
@@ -247,29 +285,50 @@ def _docling_document_from_markdown(text: str):
     return result.document
 
 
-def chunk_markdown(record: DocumentRecord) -> list[Document]:
+def chunk_markdown(
+    record: DocumentRecord,
+    conversion_result: Optional[Any] = None,
+) -> list[Document]:
     header = _build_chunk_header(record)
-    row_records, rows_truncated = read_row_data_file(record)
+    if conversion_result is not None and getattr(conversion_result, "row_records", None):
+        row_records = conversion_result.row_records
+        rows_truncated = bool(getattr(conversion_result, "rows_truncated", False))
+    else:
+        row_records, rows_truncated = read_row_data_file(record)
     if row_records:
         chunks = _chunk_dataset_rows(record, row_records, dataset_truncated=rows_truncated)
         _prepend_header(chunks, header)
         return chunks
 
-    text = read_markdown(record)
-    # Strip Docling's ``<!-- image -->`` placeholders from standard-mode
-    # conversions. They carry no retrieval signal and produce garbage chunks.
-    # llm_api mode writes real image descriptions — keep those.
-    if record.conversion_mode == "standard":
-        text = _IMAGE_PLACEHOLDER_RE.sub("", text)
-    if not text.strip():
-        return []
+    dl_doc = (
+        getattr(conversion_result, "docling_document", None)
+        if conversion_result is not None
+        else None
+    )
+    if dl_doc is None and record.conversion_mode == "standard":
+        dl_doc = read_docling_document(record)
+    from_pdf_ast = dl_doc is not None
 
-    # Read the title and VCM metadata from the record (single source of truth,
-    # extracted once during conversion and persisted). Fall back to the first
-    # heading in the markdown if the record has no title (e.g. pre-migration).
-    title = record.title or _extract_first_heading(text) or Path(record.original_filename).stem
+    if dl_doc is not None:
+        title = record.title or Path(record.original_filename).stem
+    else:
+        text = read_markdown(record)
+        # Strip Docling's ``<!-- image -->`` placeholders from standard-mode
+        # conversions. They carry no retrieval signal and produce garbage chunks.
+        # llm_api mode writes real image descriptions — keep those.
+        if record.conversion_mode == "standard":
+            text = _IMAGE_PLACEHOLDER_RE.sub("", text)
+        if not text.strip():
+            return []
+
+        # Read the title and VCM metadata from the record (single source of truth,
+        # extracted once during conversion and persisted). Fall back to the first
+        # heading in the markdown if the record has no title (e.g. pre-migration).
+        title = record.title or _extract_first_heading(text) or Path(record.original_filename).stem
+        dl_doc = _docling_document_from_markdown(text)
+
     chunker = _get_hybrid_chunker()
-    dl_doc = _docling_document_from_markdown(text)
+    doc_type = _doc_type_for_record(record)
 
     chunks: list[Document] = []
     for doc_chunk in chunker.chunk(dl_doc):
@@ -278,6 +337,8 @@ def chunk_markdown(record: DocumentRecord) -> list[Document]:
         # contextualize() prefixes the heading ancestry (title + section path)
         # and captions, so every headed chunk is self-describing.
         page_content = chunker.contextualize(doc_chunk).strip()
+        if record.conversion_mode == "standard":
+            page_content = _IMAGE_PLACEHOLDER_RE.sub("", page_content).strip()
         if not page_content:
             continue
         # Heading-less chunks (front matter before the first heading, plain
@@ -285,42 +346,56 @@ def chunk_markdown(record: DocumentRecord) -> list[Document]:
         # and methodology_codes still see the title.
         if not headings and header:
             page_content = f"{header}\n\n{page_content}"
+        elif from_pdf_ast and header and headings[0] != header:
+            headings = [header, *headings]
+            page_content = f"{header}\n{page_content}"
+        page_number = next(
+            (
+                int(prov.page_no)
+                for item in (getattr(doc_chunk.meta, "doc_items", None) or ())
+                for prov in (getattr(item, "prov", None) or ())
+                if getattr(prov, "page_no", None) is not None
+            ),
+            None,
+        )
         search_text = f"{record.original_filename or ''}\n{record.document_id or ''}\n{page_content}"
         codes = {m.upper() for m in find_document_codes(search_text)}
-        chunks.append(
-            Document(
-                page_content=page_content,
-                metadata={
-                    "source": record.original_filename,
-                    "doc_store_id": record.id,
-                    "original_filename": record.original_filename,
-                    "file_type": record.extension.lstrip("."),
-                    "tags": record.tags,
-                    # document_id = the VCM registry document ID (e.g.
-                    # "VM0047"), matching what the query rewriter extracts.
-                    # The internal doc store ID is in doc_store_id above.
-                    "document_id": record.document_id,
-                    "title": title,
-                    "registry": record.registry,
-                    "category": record.category,
-                    "publisher": record.publisher,
-                    "registry_document_id": record.document_id,
-                    "version_number": record.version_number,
-                    "doc_type": _doc_type_for_record(record),
-                    "section": " / ".join(headings) or None,
-                    "chunk_index": len(chunks),
-                    "source_chunk_index": len(chunks),
-                    "methodology_codes": sorted(codes) if codes else None,
-                },
-            )
-        )
+        chunk_meta: dict[str, Any] = {
+            "source": record.original_filename,
+            "doc_store_id": record.id,
+            "original_filename": record.original_filename,
+            "file_type": record.extension.lstrip("."),
+            "tags": record.tags,
+            # document_id = the VCM registry document ID (e.g.
+            # "VM0047"), matching what the query rewriter extracts.
+            # The internal doc store ID is in doc_store_id above.
+            "document_id": record.document_id,
+            "title": title,
+            "registry": record.registry,
+            "category": record.category,
+            "publisher": record.publisher,
+            "registry_document_id": record.document_id,
+            "version_number": record.version_number,
+            "doc_type": doc_type,
+            "section": " / ".join(headings) or None,
+            "chunk_index": len(chunks),
+            "source_chunk_index": len(chunks),
+            "methodology_codes": sorted(codes) if codes else None,
+        }
+        if page_number is not None:
+            chunk_meta["page_number"] = page_number
+        chunks.append(Document(page_content=page_content, metadata=chunk_meta))
     return chunks
 
 
-async def index_document(record: DocumentRecord, job_id: Optional[str] = None) -> int:
+async def index_document(
+    record: DocumentRecord,
+    job_id: Optional[str] = None,
+    conversion_result: Optional[Any] = None,
+) -> int:
     update_document(record.id, status="indexing")
     start = time.perf_counter()
-    chunks = chunk_markdown(record)
+    chunks = await asyncio.to_thread(chunk_markdown, record, conversion_result)
     _log_ingestion_stage("indexer", "chunking", record.id, job_id, time.perf_counter() - start, len(chunks))
 
     await asyncio.to_thread(_replace_document_chunks, record, chunks, job_id)
@@ -409,13 +484,10 @@ async def _run_debounced_invalidation() -> None:
 
 
 def _qdrant_client() -> QdrantClient:
+    from ..retrieval.qdrant_client_factory import create_qdrant_client
+
     settings = get_settings()
-    if not settings.QDRANT_URL:
-        raise ValueError("QDRANT_URL is required")
-    return QdrantClient(
-        url=settings.QDRANT_URL,
-        timeout=settings.QDRANT_TIMEOUT,
-    )
+    return create_qdrant_client(timeout=settings.QDRANT_TIMEOUT)
 
 
 def _ensure_collection(client: QdrantClient) -> None:
@@ -540,20 +612,24 @@ def _replace_document_chunks(
 
 def _delete_document_chunks_sync(document_id: str, client: Optional[QdrantClient] = None) -> None:
     qdrant_client = client or _qdrant_client()
-    settings = get_settings()
-    if not qdrant_client.collection_exists(settings.QDRANT_COLLECTION_NAME):
-        return
-    qdrant_client.delete(
-        collection_name=settings.QDRANT_COLLECTION_NAME,
-        points_selector=models.FilterSelector(
-            filter=models.Filter(
-                must=[
-                    models.FieldCondition(
-                        key="metadata.doc_store_id",
-                        match=models.MatchValue(value=document_id),
-                    )
-                ]
-            )
-        ),
-        wait=True,
-    )
+    try:
+        settings = get_settings()
+        if not qdrant_client.collection_exists(settings.QDRANT_COLLECTION_NAME):
+            return
+        qdrant_client.delete(
+            collection_name=settings.QDRANT_COLLECTION_NAME,
+            points_selector=models.FilterSelector(
+                filter=models.Filter(
+                    must=[
+                        models.FieldCondition(
+                            key="metadata.doc_store_id",
+                            match=models.MatchValue(value=document_id),
+                        )
+                    ]
+                )
+            ),
+            wait=True,
+        )
+    finally:
+        if client is None:
+            qdrant_client.close()
