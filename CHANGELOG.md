@@ -4,6 +4,43 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+# [4.4.0](https://github.com/Avtr99/Cora-ai/compare/v4.3.0...v4.4.0) (2026-12-01)
+
+
+### Features
+
+* accelerate document ingestion and backend hot paths ([9c9796e](https://github.com/Avtr99/Cora-ai/commit/9c9796ea320bd1ceeb70a5b287aaec7a8db73ac8))
+
+
+### Performance Improvements
+
+* reduce aggregate Standard-mode PDF conversion time by about 7.4x in the documented 13-document local benchmark, from about 3.5 hours to 29 minutes
+* reuse Docling document ASTs during indexing and persist JSON sidecars, cutting measured reindex setup from 3,189 ms to 516 ms
+* bound `llm_api` page rendering memory and event-loop use, reducing the measured 24-page maximum stall from 2,071.9 ms to 335.9 ms
+* speed up CSV conversion by up to 150.8x, and speed up 50,000-row conversion plus chunking by about 19.3x
+* cache embeddings in SQLite and memory, avoiding repeat external embedding calls during retrieval retries, reindexing, and repeated queries
+* speed up structured dataset context generation by 37.8x to 47.8x and document-code post-processing by 130.6x
+* speed up indexed-document routing by 355.3x and pooled SQLite operations by 27.7x
+* add optional Qdrant gRPC transport with `QDRANT_PREFER_GRPC` and `QDRANT_GRPC_PORT`
+
+
+### Bug Fixes
+
+* preserve duplicate and blank CSV column names, leading-zero identifiers, and all indexed rows while capping Markdown previews at 200 rows
+* redact undecoded Standard-mode formulas instead of indexing flattened math that can corrupt fractions, subscripts, and summations
+* expand `REDD+` correctly and preserve case-sensitive `AIM` and `FLAG` acronym handling
+* handle Qdrant gRPC errors in filtered retrieval, health checks, and settings status probes
+* remove the wall-clock stuck-job sweep that could mark live jobs failed after host sleep or clock jumps. Monotonic hard job timeouts and startup recovery now handle hung and interrupted jobs
+
+
+### Changed
+
+* add cgroup-aware Docling thread detection with `DOCUMENT_DOCLING_NUM_THREADS`. The compose ingest worker now runs one concurrent job with two Docling threads
+* store PDF page numbers in chunk metadata for Standard-mode documents
+* rewrite operator documentation in clearer language and add the verified audit at `docs/plans/performance-optimization-audit.md`
+
+Benchmark results depend on hardware, document layout, provider latency, and deployment limits. See the audit document for the measurement method and environment.
+
 # [4.3.0](https://github.com/Avtr99/Cora-ai/compare/v4.2.0...v4.3.0) (2026-11-26)
 
 
