@@ -17,7 +17,7 @@
   },
   "hooks": {
     "after:bump": "python scripts/sync_version.py",
-    "before:git:release": "git add src/version.py frontend/package.json CHANGELOG.md"
+    "before:git:release": "git add src/version.py frontend/package.json frontend/package-lock.json CHANGELOG.md"
   },
   "plugins": {
     "@release-it/conventional-changelog": {
