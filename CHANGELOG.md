@@ -31,6 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 * expand `REDD+` correctly and preserve case-sensitive `AIM` and `FLAG` acronym handling
 * handle Qdrant gRPC errors in filtered retrieval, health checks, and settings status probes
 * remove the wall-clock stuck-job sweep that could mark live jobs failed after host sleep or clock jumps. Monotonic hard job timeouts and startup recovery now handle hung and interrupted jobs
+* require React Router 7.18.7 or newer and update cross-spawn and ws, clearing critical and high frontend audit advisories
 
 
 ### Changed
